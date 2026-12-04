@@ -1340,13 +1340,14 @@ func main() {
 	// Set up logger
 	colors := os.Getenv("WHATSAPP_LOG_FILE") == ""
 	logger := waLog.Stdout("Client", "INFO", colors)
+	// Without a valid token the bridge still runs (for example to re-link by QR code by
+	// hand), but serves no API. With one, the port is bound before connecting, so a second
+	// bridge stops before it can share the WhatsApp session.
+	var listener net.Listener
 	authToken, err := loadAuthToken(os.Getenv("WHATSAPP_AUTH_TOKEN_FILE"))
 	if err != nil {
-		logger.Errorf("REST API cannot start: %v", err)
-		os.Exit(1)
-	}
-	listener, err := net.Listen("tcp", restServerAddress(restPort))
-	if err != nil {
+		logger.Warnf("REST API disabled: %v", err)
+	} else if listener, err = net.Listen("tcp", restServerAddress(restPort)); err != nil {
 		logger.Errorf("Another bridge or program already uses port %d: %v", restPort, err)
 		os.Exit(1)
 	}
@@ -1429,7 +1430,12 @@ func main() {
 		case *events.LoggedOut:
 			logger.Warnf("Device logged out, please scan QR code to log in again")
 			if os.Getenv("WHATSAPP_PAIRING_REQUEST_FILE") != "" {
-				// Unattended: stop, so the next start reports "not linked" and install.ps1 -Phone can pair again.
+				// Unattended: forget the dead session, then stop, so the next start reports
+				// "not linked" and install.ps1 -Phone can pair again. whatsmeow deletes it too,
+				// but concurrently with this event: delete it here before exiting.
+				if err := client.Store.Delete(context.Background()); err != nil {
+					logger.Errorf("Failed to forget the logged-out session: %v", err)
+				}
 				os.Exit(1)
 			}
 
@@ -1488,7 +1494,9 @@ func main() {
 						writePairingCode(os.Getenv("WHATSAPP_PAIRING_CODE_FILE"), "ERROR: "+err.Error())
 						return
 					}
-					fmt.Printf("\nPairing code: %s\n", code)
+					if logMessageText {
+						fmt.Printf("\nPairing code: %s\n", code)
+					}
 					writePairingCode(os.Getenv("WHATSAPP_PAIRING_CODE_FILE"), code)
 				}
 			} else if evt.Event == "code" {
@@ -1529,7 +1537,9 @@ func main() {
 	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
 
 	// Start REST API server
-	startRESTServer(listener, client, messageStore, restPort, authToken)
+	if listener != nil {
+		startRESTServer(listener, client, messageStore, restPort, authToken)
+	}
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)
@@ -1587,7 +1597,7 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 	err := messageStore.db.QueryRow("SELECT name FROM chats WHERE jid = ?", chatJID).Scan(&existingName)
 	if err == nil && existingName != "" {
 		// Chat exists with a name, use that
-		logger.Infof("Using existing chat name for %s: %s", chatJID, existingName)
+		logger.Infof("Using existing chat name for %s: %s", chatJID, loggedText(existingName))
 		return existingName
 	}
 
@@ -1640,7 +1650,7 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 			}
 		}
 
-		logger.Infof("Using group name: %s", name)
+		logger.Infof("Using group name: %s", loggedText(name))
 	} else {
 		// This is an individual contact
 		logger.Infof("Getting name for contact: %s", chatJID)
@@ -1657,7 +1667,7 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 			name = jid.User
 		}
 
-		logger.Infof("Using contact name: %s", name)
+		logger.Infof("Using contact name: %s", loggedText(name))
 	}
 
 	return name

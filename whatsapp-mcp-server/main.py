@@ -312,9 +312,10 @@ def get_connection_status() -> Dict[str, Any]:
     the newest message in the local store. Read-only; returns no message content.
 
     If paired is false or logged_in stays false, the linked device probably expired and the user
-    must link it again: on Windows, run `install.ps1 -Phone <number>` in %LOCALAPPDATA%\\WhatsAppMCP
-    and type the code shown in WhatsApp > Linked devices; elsewhere, restart the bridge and scan its
-    QR code. If the bridge is unreachable on Windows, `install.ps1 -Status` restarts it.
+    must link it again. On Windows, in PowerShell:
+    powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\\WhatsAppMCP\\install.ps1" -Phone <number>
+    then type the code shown in WhatsApp > Linked devices (the same command with -Status restarts an
+    unreachable bridge). Elsewhere, restart the bridge and scan its QR code.
     """
     return whatsapp_get_connection_status()
 

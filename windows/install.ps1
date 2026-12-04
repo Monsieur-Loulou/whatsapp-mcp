@@ -45,6 +45,9 @@ $BridgeTask = 'WhatsApp MCP bridge'
 $UpdateTask = 'WhatsApp MCP update'
 $AssetName = 'whatsapp-mcp-windows-x64.zip'
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+# Keep uv's Python and cache inside the install folder, so uninstalling removes them.
+$env:UV_PYTHON_INSTALL_DIR = Join-Path $Root 'runtime\python'
+$env:UV_CACHE_DIR = Join-Path $Root 'runtime\cache'
 
 function Write-Step($Text) { Write-Host "==> $Text" }
 
@@ -67,8 +70,9 @@ function Get-LatestRelease {
 }
 
 function Get-ReleaseNumber($Tag) {
-    # Tags read v<date>-<run number>: only a higher run number is newer.
-    if ($Tag -match '-(\d+)$') { return [int]$Matches[1] }
+    # Release tags read v<date>-<run number>: only a higher run number is newer.
+    # A local test install (local-<time>) counts as 0, so the next release replaces it.
+    if ($Tag -match '^v[\d.]+-(\d+)$') { return [long]$Matches[1] }
     return 0
 }
 
@@ -150,7 +154,7 @@ function Install-Version($Tag, $Url) {
     $saved = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        & $uv sync --frozen --no-dev --project (Join-Path $target 'server') --python-preference only-managed --quiet 2>&1 | ForEach-Object { "$_" }
+        & $uv sync --frozen --no-dev --project (Join-Path $target 'server') --python-preference only-managed --quiet 2>&1 | ForEach-Object { "$_" } | Out-Host
     } finally {
         $ErrorActionPreference = $saved
     }
@@ -237,7 +241,7 @@ function Update-ClaudeDesktopConfig($Target, [switch]$Remove) {
             if ($before -eq ($entry | ConvertTo-Json -Depth 32 -Compress)) { continue }
             $servers | Add-Member -NotePropertyName whatsapp -NotePropertyValue $entry -Force
         }
-        if (Test-Path $file) { Copy-Item $file "$file.bak-$(Get-Date -Format yyyyMMddHHmmss)" }
+        if (Test-Path $file) { Copy-Item $file "$file.whatsapp-mcp.bak" -Force }
         Write-Utf8File $file ($config | ConvertTo-Json -Depth 32)
         Write-Step "Updated $file"
         $changed = $true
@@ -335,7 +339,7 @@ function Request-PairingCode {
     $code = (Get-Content $PairCode -Raw).Trim()
     Remove-Item $PairCode -Force
     if ($code -eq 'ALREADY_LINKED') {
-        Write-Host 'WhatsApp is already linked on this PC. Run install.ps1 -Status; to link another account, uninstall with -RemoveData first.'
+        Write-Host 'WhatsApp is already linked on this PC: run install.ps1 -Status. If it stays disconnected, wait 5 minutes and run -Phone again (an unlinked session is cleared when the bridge restarts).'
         return
     }
     if ($code.StartsWith('ERROR')) { throw "WhatsApp refused the pairing request: $code" }
@@ -395,8 +399,8 @@ function Install-OrUpdate([switch]$OnlyIfNewer) {
     Update-ClaudeCode $target
     Remove-OldVersions
     Write-Step "WhatsApp MCP $tag is installed"
-    if ($desktopChanged) {
-        Write-Host 'Quit Claude desktop completely (system tray icon > Quit) and reopen it to load the whatsapp tools.'
+    if ($desktopChanged -and -not $OnlyIfNewer) {
+        Write-Host 'Once WhatsApp is linked: quit Claude desktop completely (system tray icon > Quit) and reopen it to load the whatsapp tools.'
     }
 }
 
@@ -414,6 +418,7 @@ function Uninstall-All {
     Update-ClaudeCode $null -Remove
     Remove-Item $Versions -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item $ActiveFile, $RootScript -Force -ErrorAction SilentlyContinue
+    Remove-Item (Join-Path $Root 'runtime') -Recurse -Force -ErrorAction SilentlyContinue
     if ($RemoveData) {
         Remove-Item $Root -Recurse -Force
         Write-Step 'Removed everything, including the WhatsApp session and messages. Also remove the device in WhatsApp > Linked devices.'

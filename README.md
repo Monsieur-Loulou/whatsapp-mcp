@@ -31,12 +31,21 @@ Here's an example of what you can do when it's connected to Claude.
 ### Prerequisites
 
 - Go
-- Python 3.6+
+- Python 3.11+
 - Anthropic Claude Desktop app (or Cursor)
 - UV (Python package manager), install with `curl -LsSf https://astral.sh/uv/install.sh | sh`
 - FFmpeg (_optional_) - Only needed for audio messages. If you want to send audio files as playable WhatsApp voice messages, they must be in `.ogg` Opus format. With FFmpeg installed, the MCP server will automatically convert non-Opus audio files. Without FFmpeg, you can still send raw audio files using the `send_file` tool.
 
 ### Steps
+
+This fork's bridge and MCP server share a private token and a media folder. Before the steps below, create them and export the variables in the shell that runs the bridge; give the same values in the `env` block of the MCP config:
+
+```bash
+mkdir -p ~/.whatsapp-mcp/outbox && openssl rand -hex 32 > ~/.whatsapp-mcp/token && chmod 600 ~/.whatsapp-mcp/token
+export WHATSAPP_AUTH_TOKEN_FILE=~/.whatsapp-mcp/token WHATSAPP_MEDIA_ROOT=~/.whatsapp-mcp/outbox
+```
+
+Without the token the bridge still links to WhatsApp but serves no API, and the MCP tools fail.
 
 1. **Clone this repository**
 
