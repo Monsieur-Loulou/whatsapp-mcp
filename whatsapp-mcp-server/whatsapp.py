@@ -751,6 +751,14 @@ def _connect_messages() -> sqlite3.Connection:
     sorts the same names while the bridge's store stays untouched.
     """
     conn = _connect_read_only(MESSAGES_DB_PATH)
+    try:
+        return _with_known_names(conn)
+    except BaseException:
+        conn.close()
+        raise
+
+
+def _with_known_names(conn: sqlite3.Connection) -> sqlite3.Connection:
     names = _person_names()
     stored = conn.execute(f"SELECT jid, name FROM main.chats WHERE {_PERSON_CHAT}").fetchall()
     conn.execute("CREATE TEMP TABLE known_names (jid TEXT PRIMARY KEY, name TEXT)")

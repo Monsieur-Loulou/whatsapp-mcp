@@ -5,6 +5,7 @@ import re
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -48,7 +49,7 @@ class FixtureStores(unittest.TestCase):
         self.token_file.write_text(TOKEN)
         self.token_file.chmod(0o600)
 
-        with sqlite3.connect(self.messages_db) as conn:
+        with closing(sqlite3.connect(self.messages_db)) as conn, conn:
             conn.executescript(
                 """
                 CREATE TABLE chats (jid TEXT PRIMARY KEY, name TEXT, last_message_time TIMESTAMP);
@@ -77,7 +78,7 @@ class FixtureStores(unittest.TestCase):
                 ],
             )
 
-        with sqlite3.connect(self.session_db) as conn:
+        with closing(sqlite3.connect(self.session_db)) as conn, conn:
             conn.executescript(
                 """
                 CREATE TABLE whatsmeow_lid_map (lid TEXT PRIMARY KEY, pn TEXT UNIQUE NOT NULL);
@@ -213,7 +214,7 @@ class PersonIdentityTests(FixtureStores):
 
     def setUp(self):
         super().setUp()
-        with sqlite3.connect(self.messages_db) as conn:
+        with closing(sqlite3.connect(self.messages_db)) as conn, conn:
             conn.executemany(
                 "INSERT INTO chats VALUES (?, ?, ?)",
                 [
@@ -236,7 +237,7 @@ class PersonIdentityTests(FixtureStores):
                     ("O2", self.GROUP, "15550000001", "from me", "2026-10-13 09:59:00+00:00", 1, ""),
                 ],
             )
-        with sqlite3.connect(self.session_db) as conn:
+        with closing(sqlite3.connect(self.session_db)) as conn, conn:
             conn.execute("INSERT INTO whatsmeow_lid_map VALUES (?, ?)", (self.BOB_LID, self.BOB_PN))
             conn.execute("INSERT INTO whatsmeow_lid_map VALUES (?, ?)", ("200000000000006", "15550000006"))
             conn.executemany(
@@ -271,7 +272,7 @@ class PersonIdentityTests(FixtureStores):
     def test_sender_without_a_link_or_a_valid_id_behaves_as_before(self):
         self.assertEqual(self.message_ids("15550000004"), [])
         self.assertEqual(self.message_ids("not a number"), [])
-        with sqlite3.connect(self.messages_db) as conn:
+        with closing(sqlite3.connect(self.messages_db)) as conn, conn:
             conn.execute(
                 "INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me, media_type)"
                 " VALUES ('U1', ?, '200000000000008@lid', 'unlinked', '2026-10-13 11:00:00+00:00', 0, '')",
@@ -280,9 +281,9 @@ class PersonIdentityTests(FixtureStores):
         self.assertEqual(self.message_ids("200000000000008"), ["U1"])
 
     def test_a_lid_with_the_same_digits_as_a_number_stays_another_person(self):
-        with sqlite3.connect(self.session_db) as conn:
+        with closing(sqlite3.connect(self.session_db)) as conn, conn:
             conn.execute("INSERT INTO whatsmeow_lid_map VALUES (?, ?)", (self.BOB_PN, "15550000008"))
-        with sqlite3.connect(self.messages_db) as conn:
+        with closing(sqlite3.connect(self.messages_db)) as conn, conn:
             conn.execute(
                 "INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me, media_type)"
                 f" VALUES ('C1', ?, '{self.BOB_PN}@lid', 'other person', '2026-10-13 11:00:00+00:00', 0, '')",
@@ -310,7 +311,7 @@ class PersonIdentityTests(FixtureStores):
         return chat["jid"] if chat else None
 
     def add_lid_chat(self, lid):
-        with sqlite3.connect(self.messages_db) as conn:
+        with closing(sqlite3.connect(self.messages_db)) as conn, conn:
             conn.execute("INSERT INTO chats VALUES (?, ?, ?)", (f"{lid}@lid", lid, "2026-10-14 09:00:00+00:00"))
 
     def test_a_number_finds_a_direct_chat_that_only_exists_under_lid(self):
@@ -345,7 +346,7 @@ class PersonIdentityTests(FixtureStores):
         self.assertEqual(self.contact("Fictional Group"), {})
 
     def test_contact_search_keeps_a_number_that_matches_another_persons_lid(self):
-        with sqlite3.connect(self.session_db) as conn:
+        with closing(sqlite3.connect(self.session_db)) as conn, conn:
             conn.execute("INSERT INTO whatsmeow_lid_map VALUES ('15550000002', '15550000008')")
         self.assertEqual(self.contact("Mallory")["15550000002@s.whatsapp.net"]["phone_number"], "15550000002")
 
@@ -375,7 +376,7 @@ class PersonIdentityTests(FixtureStores):
             self.assertEqual(list(self.chat_names(query="Mallory")), ["15550000002@s.whatsapp.net"])
 
     def test_number_searches_survive_without_the_session_store(self):
-        with sqlite3.connect(self.messages_db) as conn:
+        with closing(sqlite3.connect(self.messages_db)) as conn, conn:
             conn.execute("INSERT INTO chats VALUES ('120363000000000003@g.us', '12345', '2026-10-13 06:00:00+00:00')")
         with patch.object(whatsapp, "WHATSAPP_SESSION_DB_PATH", str(Path(self.directory.name, "absent.db"))):
             self.assertEqual(list(self.chat_names(query="12345")), ["120363000000000003@g.us"])
@@ -437,7 +438,7 @@ class PersonIdentityTests(FixtureStores):
         call_tool("list_chats", {"sort_by": "name"})
         call_tool("list_messages", {"sender_phone_number": self.BOB_PN})
         self.assertEqual([store.read_bytes() for store in stores], before)
-        with sqlite3.connect(self.messages_db) as conn:
+        with closing(sqlite3.connect(self.messages_db)) as conn, conn:
             stored = conn.execute("SELECT name FROM chats WHERE jid = ?", (f"{self.BOB_LID}@lid",)).fetchone()
         self.assertEqual(stored, (self.BOB_LID,))
 
@@ -469,7 +470,7 @@ class LastMessageOptionTests(FixtureStores):
         assert_wrapped(self, latest["last_message"], "send money")
 
     def test_a_chat_with_two_last_messages_is_listed_once(self):
-        with sqlite3.connect(self.messages_db) as conn:
+        with closing(sqlite3.connect(self.messages_db)) as conn, conn:
             conn.execute(
                 "INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me, media_type)"
                 " VALUES ('M4', '15550000002@s.whatsapp.net', '15550000002', 'same second',"
