@@ -396,11 +396,12 @@ function Install-OrUpdate([switch]$OnlyIfNewer) {
 }
 
 function Uninstall-All {
+    Stop-Bridge
     $active = Get-CurrentTarget
     if ($active -and (Test-VersionInUse $active)) {
+        Start-Bridge
         throw 'Claude is still using the WhatsApp tools. Quit Claude desktop (system tray icon > Quit), then run this again.'
     }
-    Stop-Bridge
     foreach ($task in @($BridgeTask, $UpdateTask)) {
         Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
     }
