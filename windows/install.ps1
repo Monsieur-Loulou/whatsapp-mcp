@@ -5,7 +5,8 @@
 .DESCRIPTION
   No administrator rights needed. Everything lives in %LOCALAPPDATA%\WhatsAppMCP:
     versions\<tag>   one folder per release (bridge, MCP server, this script)
-    current          junction to the active version
+    active-version   the tag in use; Claude's config and the tasks point at its folder
+    install.ps1      a copy of the active version's script, for the commands below
     data             session, messages, token, logs (kept across updates)
 
   install.ps1                    install or repair, then keep the latest release
@@ -31,7 +32,8 @@ $ProgressPreference = 'SilentlyContinue'
 
 $Root = Join-Path $env:LOCALAPPDATA 'WhatsAppMCP'
 $Versions = Join-Path $Root 'versions'
-$Current = Join-Path $Root 'current'
+$ActiveFile = Join-Path $Root 'active-version'
+$RootScript = Join-Path $Root 'install.ps1'
 $Data = Join-Path $Root 'data'
 $Store = Join-Path $Data 'store'
 $TokenFile = Join-Path $Data 'auth\token'
@@ -70,16 +72,16 @@ function Get-ReleaseNumber($Tag) {
     return 0
 }
 
-function Get-CurrentTarget {
-    if (-not (Test-Path $Current)) { return $null }
-    $target = (Get-Item $Current).Target
-    if ($target -is [array]) { $target = $target[0] }
-    return $target
+function Get-CurrentTag {
+    if (Test-Path $ActiveFile) { return (Get-Content $ActiveFile -Raw).Trim() }
+    return $null
 }
 
-function Get-CurrentTag {
-    $file = Join-Path $Current 'VERSION'
-    if (Test-Path $file) { return (Get-Content $file -Raw).Trim() }
+function Get-CurrentTarget {
+    $tag = Get-CurrentTag
+    if (-not $tag) { return $null }
+    $target = Join-Path $Versions $tag
+    if (Test-Path $target) { return $target }
     return $null
 }
 
@@ -157,12 +159,14 @@ function Install-Version($Tag, $Url) {
     return $target
 }
 
-function Set-CurrentJunction($Target) {
-    if (Test-Path $Current) { cmd /c rmdir "$Current" | Out-Null }
-    New-Item -ItemType Junction -Path $Current -Target $Target | Out-Null
+function Set-Current($Target) {
+    # No junction: Windows refuses to traverse one made by a non-elevated process
+    # from an elevated one ("untrusted mount point"). Plain paths and a tag file instead.
+    Copy-Item (Join-Path $Target 'install.ps1') $RootScript -Force
+    Write-Utf8File $ActiveFile (Split-Path $Target -Leaf)
 }
 
-function Register-Tasks {
+function Register-Tasks($Target) {
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -StartWhenAvailable
     # The real account name: $env:USERDOMAIN reads WORKGROUP in some sessions (SSH).
@@ -172,19 +176,19 @@ function Register-Tasks {
     # Started at logon, then every 5 minutes: a stopped bridge comes back, a running one is left alone.
     $logon = New-ScheduledTaskTrigger -AtLogOn -User $user
     $repeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)
-    $bridge = New-ScheduledTaskAction -Execute (Join-Path $Current 'whatsapp-bridge.exe') -WorkingDirectory $Data
+    $bridge = New-ScheduledTaskAction -Execute (Join-Path $Target 'whatsapp-bridge.exe') -WorkingDirectory $Data
     Register-ScheduledTask -TaskName $BridgeTask -Action $bridge -Trigger @($logon, $repeat) -Settings $settings -Principal $principal -Force | Out-Null
 
     $daily = New-ScheduledTaskTrigger -Daily -At '12:30'
-    $updateArgs = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$(Join-Path $Current 'install.ps1')`" -Update"
+    $updateArgs = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$RootScript`" -Update"
     $updater = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $updateArgs
     Register-ScheduledTask -TaskName $UpdateTask -Action $updater -Trigger $daily -Settings $settings -Principal $principal -Force | Out-Null
 }
 
-function Get-ServerEntry {
+function Get-ServerEntry($Target) {
     [ordered]@{
-        command = (Join-Path $Current 'server\.venv\Scripts\python.exe')
-        args    = @((Join-Path $Current 'server\main.py'))
+        command = (Join-Path $Target 'server\.venv\Scripts\python.exe')
+        args    = @((Join-Path $Target 'server\main.py'))
         env     = [ordered]@{
             WHATSAPP_AUTH_TOKEN_FILE  = $TokenFile
             WHATSAPP_MESSAGES_DB_PATH = (Join-Path $Store 'messages.db')
@@ -207,7 +211,7 @@ function Get-ClaudeConfigFiles {
     $files
 }
 
-function Update-ClaudeDesktopConfig([switch]$Remove) {
+function Update-ClaudeDesktopConfig($Target, [switch]$Remove) {
     $changed = $false
     foreach ($file in Get-ClaudeConfigFiles) {
         $config = [pscustomobject]@{}
@@ -229,7 +233,7 @@ function Update-ClaudeDesktopConfig([switch]$Remove) {
             if (-not ($servers.PSObject.Properties.Name -contains 'whatsapp')) { continue }
             $servers.PSObject.Properties.Remove('whatsapp')
         } else {
-            $entry = [pscustomobject](Get-ServerEntry)
+            $entry = [pscustomobject](Get-ServerEntry $Target)
             if ($before -eq ($entry | ConvertTo-Json -Depth 32 -Compress)) { continue }
             $servers | Add-Member -NotePropertyName whatsapp -NotePropertyValue $entry -Force
         }
@@ -241,7 +245,7 @@ function Update-ClaudeDesktopConfig([switch]$Remove) {
     return $changed
 }
 
-function Update-ClaudeCode([switch]$Remove) {
+function Update-ClaudeCode($Target, [switch]$Remove) {
     $claude = Get-Command claude -ErrorAction SilentlyContinue
     if (-not $claude) { return }
     # Windows PowerShell turns a native command's stderr into a terminating error under 'Stop'.
@@ -250,7 +254,7 @@ function Update-ClaudeCode([switch]$Remove) {
     try {
         & $claude.Source mcp remove whatsapp -s user 2>&1 | Out-Null
         if ($Remove) { return }
-        $entry = Get-ServerEntry
+        $entry = Get-ServerEntry $Target
         $envArgs = @()
         foreach ($key in $entry.env.Keys) { $envArgs += @('-e', "$key=$($entry.env[$key])") }
         & $claude.Source mcp add whatsapp -s user @envArgs -- $entry.command $entry.args[0] 2>&1 | Out-Null
@@ -262,8 +266,8 @@ function Update-ClaudeCode([switch]$Remove) {
 }
 
 function Test-VersionInUse($Dir) {
-    # A running program's file cannot be opened for exclusive write. Claude starts the
-    # server through the 'current' junction, so the path alone cannot tell which version runs.
+    # A running program's file cannot be opened for exclusive write: an open Claude
+    # window keeps running the version it started with until it restarts.
     foreach ($exe in @('server\.venv\Scripts\python.exe', 'whatsapp-bridge.exe')) {
         $path = Join-Path $Dir $exe
         if (-not (Test-Path $path)) { continue }
@@ -372,8 +376,8 @@ function Install-OrUpdate([switch]$OnlyIfNewer) {
     }
     $wasConnected = [bool](Invoke-BridgeStatus).connected
     Stop-Bridge
-    Set-CurrentJunction $target
-    Register-Tasks
+    Set-Current $target
+    Register-Tasks $target
     Start-Bridge
 
     if ($wasConnected) {
@@ -381,14 +385,15 @@ function Install-OrUpdate([switch]$OnlyIfNewer) {
             Add-Content $rejected $tag
             Write-Step "Version $tag did not reconnect: going back to the previous version"
             Stop-Bridge
-            Set-CurrentJunction $previous
+            Set-Current $previous
+            Register-Tasks $previous
             Start-Bridge
             throw "Update to $tag failed; kept the previous version."
         }
     }
+    $desktopChanged = Update-ClaudeDesktopConfig $target
+    Update-ClaudeCode $target
     Remove-OldVersions
-    $desktopChanged = Update-ClaudeDesktopConfig
-    if (-not $OnlyIfNewer) { Update-ClaudeCode }
     Write-Step "WhatsApp MCP $tag is installed"
     if ($desktopChanged) {
         Write-Host 'Quit Claude desktop completely (system tray icon > Quit) and reopen it to load the whatsapp tools.'
@@ -405,10 +410,10 @@ function Uninstall-All {
     foreach ($task in @($BridgeTask, $UpdateTask)) {
         Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
     }
-    Update-ClaudeDesktopConfig -Remove | Out-Null
-    Update-ClaudeCode -Remove
-    if (Test-Path $Current) { cmd /c rmdir "$Current" | Out-Null }
+    Update-ClaudeDesktopConfig $null -Remove | Out-Null
+    Update-ClaudeCode $null -Remove
     Remove-Item $Versions -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item $ActiveFile, $RootScript -Force -ErrorAction SilentlyContinue
     if ($RemoveData) {
         Remove-Item $Root -Recurse -Force
         Write-Step 'Removed everything, including the WhatsApp session and messages. Also remove the device in WhatsApp > Linked devices.'
@@ -426,7 +431,7 @@ if ($Update) {
     exit 0
 }
 if ($Phone) {
-    if (-not (Test-Path $Current)) { Install-OrUpdate }
+    if (-not (Get-CurrentTarget)) { Install-OrUpdate }
     Request-PairingCode
     exit 0
 }

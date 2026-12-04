@@ -39,7 +39,7 @@ If it fails:
 Ask the user for the phone number of their WhatsApp account, with the country code (for example `+33 6 12 34 56 78`). Then run:
 
 ```
-powershell -NoProfile -ExecutionPolicy Bypass -Command '& "$env:LOCALAPPDATA\WhatsAppMCP\current\install.ps1" -Phone "+33612345678"'
+powershell -NoProfile -ExecutionPolicy Bypass -Command '& "$env:LOCALAPPDATA\WhatsAppMCP\install.ps1" -Phone "+33612345678"'
 ```
 
 It prints `PAIRING CODE: XXXX-XXXX` within a minute. Show the code to the user at once, with these steps (the code expires after about 2 minutes):
@@ -53,7 +53,7 @@ WhatsApp also sends a notification on the phone that opens the same screen.
 When the user says it is done, check:
 
 ```
-powershell -NoProfile -ExecutionPolicy Bypass -Command '& "$env:LOCALAPPDATA\WhatsAppMCP\current\install.ps1" -Status'
+powershell -NoProfile -ExecutionPolicy Bypass -Command '& "$env:LOCALAPPDATA\WhatsAppMCP\install.ps1" -Status'
 ```
 
 Expected: `WhatsApp is linked and connected`. It can take up to a minute. If the code expired, run the `-Phone` command again for a new one.

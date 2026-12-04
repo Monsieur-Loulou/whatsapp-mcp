@@ -89,7 +89,8 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File windows/install.ps1 -ZipPath $env:ZIP
           if ($LASTEXITCODE -ne 0) { throw "reinstall failed: $LASTEXITCODE" }
           $root = Join-Path $env:LOCALAPPDATA 'WhatsAppMCP'
-          $py = Join-Path $root 'current\server\.venv\Scripts\python.exe'
+          $active = Join-Path $root ('versions\' + (Get-Content (Join-Path $root 'active-version') -Raw).Trim())
+          $py = Join-Path $active 'server\.venv\Scripts\python.exe'
           $env:WHATSAPP_AUTH_TOKEN_FILE = Join-Path $root 'data\auth\token'
           $env:WHATSAPP_MESSAGES_DB_PATH = Join-Path $root 'data\store\messages.db'
           $env:WHATSAPP_MEDIA_ROOT = Join-Path $root 'data\outbox'
@@ -110,7 +111,7 @@ jobs:
           asyncio.run(main())
           '@
           $ErrorActionPreference = 'Continue'
-          & $py $client (Join-Path $root 'current\server\main.py')
+          & $py $client (Join-Path $active 'server\main.py')
           $code = $LASTEXITCODE
           $ErrorActionPreference = 'Stop'
           if ($code -ne 0) { throw "the installed MCP server failed a client session: $code" }
