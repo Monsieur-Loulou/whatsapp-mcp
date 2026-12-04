@@ -93,12 +93,27 @@ jobs:
           $env:WHATSAPP_AUTH_TOKEN_FILE = Join-Path $root 'data\auth\token'
           $env:WHATSAPP_MESSAGES_DB_PATH = Join-Path $root 'data\store\messages.db'
           $env:WHATSAPP_MEDIA_ROOT = Join-Path $root 'data\outbox'
-          $init = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}'
-          # Windows PowerShell turns the server's stderr logs into errors under 'Stop'.
+          # A real MCP client session over stdio, as Claude desktop starts it.
+          $client = Join-Path $env:RUNNER_TEMP 'smoke.py'
+          Set-Content -Path $client -Encoding ASCII -Value @'
+          import asyncio, os, sys
+          from mcp import ClientSession, StdioServerParameters
+          from mcp.client.stdio import stdio_client
+          server = StdioServerParameters(command=sys.executable, args=[sys.argv[1]], env=dict(os.environ))
+          async def main():
+              async with stdio_client(server) as (read, write):
+                  async with ClientSession(read, write) as session:
+                      await session.initialize()
+                      tools = await session.list_tools()
+                      assert len(tools.tools) > 10, tools
+                      print(len(tools.tools), "tools")
+          asyncio.run(main())
+          '@
           $ErrorActionPreference = 'Continue'
-          $out = $init | & $py (Join-Path $root 'current\server\main.py') 2>$null
+          & $py $client (Join-Path $root 'current\server\main.py')
+          $code = $LASTEXITCODE
           $ErrorActionPreference = 'Stop'
-          if (-not ($out -match '"serverInfo"')) { throw "the installed MCP server did not answer initialize: $out" }
+          if ($code -ne 0) { throw "the installed MCP server failed a client session: $code" }
           powershell -NoProfile -ExecutionPolicy Bypass -File windows/install.ps1 -Uninstall -RemoveData
           if ($LASTEXITCODE -ne 0) { throw "uninstall failed: $LASTEXITCODE" }
       - name: Publish the release
