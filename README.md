@@ -4,21 +4,17 @@ This is a Model Context Protocol (MCP) server for WhatsApp.
 
 Fork of [lharries/whatsapp-mcp](https://github.com/lharries/whatsapp-mcp) with a hardened bridge (local bearer token, loopback-only API, untrusted-content wrapping), more tools, and a one-step Windows install that updates itself.
 
-## Windows: install with your AI
+## Install on Windows
 
-Give your AI assistant (the Code tab of the Claude desktop app, Claude Code, Codex or any agent with a terminal) this sentence:
+**Users:** give this page's link to your AI assistant and ask it to install it (for example "install this: https://github.com/Monsieur-Loulou/whatsapp-mcp"). It works with the Code tab of the Claude desktop app, Claude Code, Codex, or any agent that can run commands. It installs everything for your Windows user, asks for your WhatsApp phone number and gives you an 8-character code to type in WhatsApp. New releases then install themselves every day.
 
-> Install the WhatsApp MCP for me by following https://github.com/Monsieur-Loulou/whatsapp-mcp/blob/main/INSTALL.md
+**AI agents asked to install this on Windows:** follow [INSTALL.md](https://github.com/Monsieur-Loulou/whatsapp-mcp/blob/main/INSTALL.md) step by step (raw text: https://raw.githubusercontent.com/Monsieur-Loulou/whatsapp-mcp/main/INSTALL.md). Do not build from source or follow the manual installation below.
 
-It installs everything for your Windows user, asks for your phone number, and gives you an 8-character code to type in WhatsApp. A daily task installs each new release.
-
-Without an AI agent, open PowerShell and run:
+Without an AI agent, open PowerShell, run this line, then follow [INSTALL.md](INSTALL.md) from step 3:
 
 ```
 powershell -NoProfile -ExecutionPolicy Bypass -Command '$f = Join-Path $env:TEMP "whatsapp-mcp-install.ps1"; Invoke-WebRequest https://github.com/Monsieur-Loulou/whatsapp-mcp/releases/latest/download/install.ps1 -OutFile $f -UseBasicParsing; & $f'
 ```
-
-then follow [INSTALL.md](INSTALL.md) from step 3.
 
 With this you can search and read your personal Whatsapp messages (including images, videos, documents, and audio messages), search your contacts and send messages to either individuals or groups. You can also send media files including images, videos, documents, and audio messages.
 
