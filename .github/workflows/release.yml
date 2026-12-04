@@ -1,0 +1,78 @@
+name: Test and release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: whatsapp-bridge/go.mod
+          cache-dependency-path: whatsapp-bridge/go.sum
+      - name: Go tests
+        working-directory: whatsapp-bridge
+        env:
+          CGO_ENABLED: '1'
+        run: go test ./...
+      - uses: astral-sh/setup-uv@v6
+      - name: Python tests
+        working-directory: whatsapp-mcp-server
+        run: uv run --frozen python -m unittest -v
+
+  release:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: whatsapp-bridge/go.mod
+          cache-dependency-path: whatsapp-bridge/go.sum
+      - name: Build the Windows package
+        shell: pwsh
+        env:
+          CGO_ENABLED: '1'
+        run: |
+          $tag = "v$(Get-Date -Format 'yyyy.MM.dd')-$env:GITHUB_RUN_NUMBER"
+          $pkg = Join-Path $env:RUNNER_TEMP 'pkg'
+          New-Item -ItemType Directory -Force $pkg | Out-Null
+          Push-Location whatsapp-bridge
+          # windowsgui: no console window when the task starts the bridge at logon.
+          go build -trimpath -ldflags "-s -w -H=windowsgui" -o (Join-Path $pkg 'whatsapp-bridge.exe') .
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Pop-Location
+          $uvZip = Join-Path $env:RUNNER_TEMP 'uv.zip'
+          Invoke-WebRequest https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip -OutFile $uvZip
+          Expand-Archive $uvZip -DestinationPath (Join-Path $env:RUNNER_TEMP 'uv')
+          Copy-Item (Join-Path $env:RUNNER_TEMP 'uv\uv.exe') $pkg
+          $server = Join-Path $pkg 'server'
+          New-Item -ItemType Directory $server | Out-Null
+          Copy-Item whatsapp-mcp-server\*.py, whatsapp-mcp-server\pyproject.toml, whatsapp-mcp-server\uv.lock, whatsapp-mcp-server\.python-version $server
+          Remove-Item (Join-Path $server 'test_*.py')
+          Copy-Item windows\install.ps1 $pkg
+          Set-Content -Path (Join-Path $pkg 'VERSION') -Value $tag -NoNewline
+          $zip = Join-Path $env:RUNNER_TEMP 'whatsapp-mcp-windows-x64.zip'
+          Compress-Archive -Path (Join-Path $pkg '*') -DestinationPath $zip
+          "TAG=$tag" | Out-File -Append $env:GITHUB_ENV
+          "ZIP=$zip" | Out-File -Append $env:GITHUB_ENV
+      - name: Publish the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:TAG $env:ZIP windows/install.ps1 --title $env:TAG --notes "Automatic build of $env:GITHUB_SHA" --latest

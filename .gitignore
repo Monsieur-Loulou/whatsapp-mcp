@@ -1,0 +1,8 @@
+*.db
+claude_desktop_config.json
+whatsapp.log
+
+# Private local data — must never be pushed
+whatsapp-bridge/store/
+whatsapp-bridge/logs/
+whatsapp-bridge/whatsapp-bridge

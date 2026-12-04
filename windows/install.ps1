@@ -1,0 +1,351 @@
+<#
+.SYNOPSIS
+  Installs, updates, pairs or removes the WhatsApp MCP server on Windows, for the current user.
+
+.DESCRIPTION
+  No administrator rights needed. Everything lives in %LOCALAPPDATA%\WhatsAppMCP:
+    versions\<tag>   one folder per release (bridge, MCP server, this script)
+    current          junction to the active version
+    data             session, messages, token, logs (kept across updates)
+
+  install.ps1                    install or repair, then keep the latest release
+  install.ps1 -Phone +33612345678  show a code to link WhatsApp (Linked devices > Link with phone number)
+  install.ps1 -Status            say whether WhatsApp is linked and connected
+  install.ps1 -Update            install the latest release if newer (run daily by a scheduled task)
+  install.ps1 -Uninstall         remove tasks and Claude entries; keeps data unless -RemoveData
+#>
+[CmdletBinding()]
+param(
+    [string]$Phone,
+    [switch]$Status,
+    [switch]$Update,
+    [switch]$Uninstall,
+    [switch]$RemoveData,
+    [string]$ZipPath,
+    [string]$Repo = 'Monsieur-Loulou/whatsapp-mcp'
+)
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+$Root = Join-Path $env:LOCALAPPDATA 'WhatsAppMCP'
+$Versions = Join-Path $Root 'versions'
+$Current = Join-Path $Root 'current'
+$Data = Join-Path $Root 'data'
+$Store = Join-Path $Data 'store'
+$TokenFile = Join-Path $Data 'auth\token'
+$Outbox = Join-Path $Data 'outbox'
+$Logs = Join-Path $Data 'logs'
+$PairRequest = Join-Path $Data 'pairing-request'
+$PairCode = Join-Path $Data 'pairing-code'
+$BridgeTask = 'WhatsApp MCP bridge'
+$UpdateTask = 'WhatsApp MCP update'
+$AssetName = 'whatsapp-mcp-windows-x64.zip'
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+function Write-Step($Text) { Write-Host "==> $Text" }
+
+function Write-Utf8File($Path, $Text) {
+    [IO.File]::WriteAllText($Path, $Text, $Utf8NoBom)
+}
+
+function Assert-SmartAppControlOff {
+    $state = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy' -Name VerifiedAndReputablePolicyState -ErrorAction SilentlyContinue).VerifiedAndReputablePolicyState
+    if ($state -eq 1) {
+        throw 'Smart App Control is on and will block the unsigned WhatsApp bridge. Turn it off in Windows Security > App & browser control > Smart App Control, then run this again.'
+    }
+}
+
+function Get-LatestRelease {
+    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ 'User-Agent' = 'whatsapp-mcp-installer' }
+    $asset = $release.assets | Where-Object { $_.name -eq $AssetName } | Select-Object -First 1
+    if (-not $asset) { throw "Release $($release.tag_name) has no $AssetName" }
+    [pscustomobject]@{ Tag = $release.tag_name; Url = $asset.browser_download_url }
+}
+
+function Get-CurrentTag {
+    $file = Join-Path $Current 'VERSION'
+    if (Test-Path $file) { return (Get-Content $file -Raw).Trim() }
+    return $null
+}
+
+function Get-Token {
+    (Get-Content $TokenFile -Raw).Trim()
+}
+
+function Invoke-BridgeStatus {
+    try {
+        $headers = @{ Authorization = "Bearer $(Get-Token)" }
+        return Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8081/api/status' -Headers $headers -ContentType 'application/json' -Body '{}' -TimeoutSec 5
+    } catch {
+        return $null
+    }
+}
+
+function Stop-Bridge {
+    if (Get-ScheduledTask -TaskName $BridgeTask -ErrorAction SilentlyContinue) {
+        Stop-ScheduledTask -TaskName $BridgeTask -ErrorAction SilentlyContinue
+    }
+    Get-Process -Name 'whatsapp-bridge' -ErrorAction SilentlyContinue | Where-Object {
+        $_.Path -and $_.Path.StartsWith($Root, [StringComparison]::OrdinalIgnoreCase)
+    } | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
+}
+
+function Start-Bridge {
+    Start-ScheduledTask -TaskName $BridgeTask
+}
+
+function Initialize-Data {
+    foreach ($dir in @($Versions, $Data, $Store, (Split-Path $TokenFile), $Outbox, $Logs)) {
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    }
+    if (-not (Test-Path $TokenFile)) {
+        $bytes = New-Object byte[] 32
+        [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+        Write-Utf8File $TokenFile (($bytes | ForEach-Object { $_.ToString('x2') }) -join '')
+    }
+    $envText = @(
+        "WHATSAPP_AUTH_TOKEN_FILE=$TokenFile",
+        "WHATSAPP_MEDIA_ROOT=$Outbox",
+        "WHATSAPP_LOG_FILE=$(Join-Path $Logs 'bridge.log')",
+        "WHATSAPP_PAIRING_REQUEST_FILE=$PairRequest",
+        "WHATSAPP_PAIRING_CODE_FILE=$PairCode"
+    ) -join "`r`n"
+    Write-Utf8File (Join-Path $Data 'bridge.env') $envText
+}
+
+function Install-Version($Tag, $Url) {
+    $target = Join-Path $Versions $Tag
+    $ready = Join-Path $target '.ready'
+    if (Test-Path $ready) { return $target }
+    if (Test-Path $target) { Remove-Item $target -Recurse -Force }
+    $zip = Join-Path $env:TEMP "whatsapp-mcp-$Tag.zip"
+    if ($ZipPath) {
+        Copy-Item $ZipPath $zip -Force
+    } else {
+        Write-Step "Downloading $Tag"
+        Invoke-WebRequest -Uri $Url -OutFile $zip -UseBasicParsing
+    }
+    Expand-Archive -Path $zip -DestinationPath $target -Force
+    Remove-Item $zip -Force
+    Write-Step 'Installing Python and the MCP server dependencies'
+    $uv = Join-Path $target 'uv.exe'
+    & $uv sync --frozen --no-dev --project (Join-Path $target 'server') --python-preference only-managed --quiet
+    if ($LASTEXITCODE -ne 0) { throw "uv sync failed with code $LASTEXITCODE" }
+    Write-Utf8File $ready $Tag
+    return $target
+}
+
+function Set-CurrentJunction($Target) {
+    if (Test-Path $Current) { cmd /c rmdir "$Current" | Out-Null }
+    New-Item -ItemType Junction -Path $Current -Target $Target | Out-Null
+}
+
+function Register-Tasks {
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -StartWhenAvailable
+    $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
+
+    # Started at logon, then every 5 minutes: a stopped bridge comes back, a running one is left alone.
+    $logon = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+    $repeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)
+    $bridge = New-ScheduledTaskAction -Execute (Join-Path $Current 'whatsapp-bridge.exe') -WorkingDirectory $Data
+    Register-ScheduledTask -TaskName $BridgeTask -Action $bridge -Trigger @($logon, $repeat) -Settings $settings -Principal $principal -Force | Out-Null
+
+    $daily = New-ScheduledTaskTrigger -Daily -At '12:30'
+    $updateArgs = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$(Join-Path $Current 'install.ps1')`" -Update"
+    $updater = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $updateArgs
+    Register-ScheduledTask -TaskName $UpdateTask -Action $updater -Trigger $daily -Settings $settings -Principal $principal -Force | Out-Null
+}
+
+function Get-ServerEntry {
+    [ordered]@{
+        command = (Join-Path $Current 'server\.venv\Scripts\python.exe')
+        args    = @((Join-Path $Current 'server\main.py'))
+        env     = [ordered]@{
+            WHATSAPP_AUTH_TOKEN_FILE  = $TokenFile
+            WHATSAPP_MESSAGES_DB_PATH = (Join-Path $Store 'messages.db')
+            WHATSAPP_MEDIA_ROOT       = $Outbox
+            PYTHONUTF8                = '1'
+        }
+    }
+}
+
+function Get-ClaudeConfigFiles {
+    # Claude desktop reads %APPDATA%\Claude, or its package folder when installed as MSIX.
+    $dirs = @()
+    Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Packages') -Directory -Filter 'Claude_*' -ErrorAction SilentlyContinue | ForEach-Object {
+        $dirs += Join-Path $_.FullName 'LocalCache\Roaming\Claude'
+    }
+    $classic = Join-Path $env:APPDATA 'Claude'
+    if ((Test-Path $classic) -or $dirs.Count -eq 0) { $dirs += $classic }
+    $dirs | ForEach-Object { Join-Path $_ 'claude_desktop_config.json' }
+}
+
+function Update-ClaudeDesktopConfig([switch]$Remove) {
+    $changed = $false
+    foreach ($file in Get-ClaudeConfigFiles) {
+        $config = [pscustomobject]@{}
+        if (Test-Path $file) {
+            $raw = [IO.File]::ReadAllText($file)
+            if ($raw.Trim()) { $config = $raw | ConvertFrom-Json }
+        } elseif ($Remove) {
+            continue
+        } else {
+            New-Item -ItemType Directory -Force -Path (Split-Path $file) | Out-Null
+        }
+        if (-not ($config.PSObject.Properties.Name -contains 'mcpServers')) {
+            if ($Remove) { continue }
+            $config | Add-Member -NotePropertyName mcpServers -NotePropertyValue ([pscustomobject]@{})
+        }
+        $servers = $config.mcpServers
+        $before = ($servers.whatsapp | ConvertTo-Json -Depth 32 -Compress)
+        if ($Remove) {
+            if (-not ($servers.PSObject.Properties.Name -contains 'whatsapp')) { continue }
+            $servers.PSObject.Properties.Remove('whatsapp')
+        } else {
+            $entry = [pscustomobject](Get-ServerEntry)
+            if ($before -eq ($entry | ConvertTo-Json -Depth 32 -Compress)) { continue }
+            $servers | Add-Member -NotePropertyName whatsapp -NotePropertyValue $entry -Force
+        }
+        if (Test-Path $file) { Copy-Item $file "$file.bak-$(Get-Date -Format yyyyMMddHHmmss)" }
+        Write-Utf8File $file ($config | ConvertTo-Json -Depth 32)
+        Write-Step "Updated $file"
+        $changed = $true
+    }
+    return $changed
+}
+
+function Update-ClaudeCode([switch]$Remove) {
+    $claude = Get-Command claude -ErrorAction SilentlyContinue
+    if (-not $claude) { return }
+    & $claude.Source mcp remove whatsapp -s user 2>$null | Out-Null
+    if ($Remove) { return }
+    $entry = Get-ServerEntry
+    $envArgs = @()
+    foreach ($key in $entry.env.Keys) { $envArgs += @('-e', "$key=$($entry.env[$key])") }
+    & $claude.Source mcp add whatsapp -s user @envArgs -- $entry.command $entry.args[0] | Out-Null
+    if ($LASTEXITCODE -eq 0) { Write-Step 'Added the whatsapp server to Claude Code' }
+}
+
+function Remove-OldVersions {
+    $keep = (Get-Item $Current).Target
+    if ($keep -is [array]) { $keep = $keep[0] }
+    Get-ChildItem $Versions -Directory | Where-Object { $_.FullName -ne $keep } | ForEach-Object {
+        # A version still used by an open Claude window stays locked: it goes on a later run.
+        Remove-Item $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Show-Status {
+    $state = Invoke-BridgeStatus
+    if ($state -and $state.connected) {
+        Write-Host "WhatsApp is linked and connected ($($state.own_jid))."
+        return $true
+    }
+    if ($state) {
+        Write-Host 'The bridge runs but WhatsApp is not connected. Check the internet connection, then the bridge log.'
+    } else {
+        Write-Host 'WhatsApp is not linked yet, or the bridge is not running. Link it with: install.ps1 -Phone <your number with country code>'
+    }
+    Write-Host "Bridge log: $(Join-Path $Logs 'bridge.log')"
+    return $false
+}
+
+function Request-PairingCode {
+    $digits = ($Phone -replace '[^0-9]', '')
+    if ($digits.Length -lt 7 -or $digits.StartsWith('0')) {
+        throw 'Give the phone number in international format, with the country code and no leading 0, e.g. +33612345678.'
+    }
+    if ((Invoke-BridgeStatus).connected) { Write-Host 'WhatsApp is already linked.'; return }
+    Stop-Bridge
+    Remove-Item $PairCode -Force -ErrorAction SilentlyContinue
+    Write-Utf8File $PairRequest $digits
+    Start-Bridge
+    $deadline = (Get-Date).AddSeconds(60)
+    while ((Get-Date) -lt $deadline -and -not (Test-Path $PairCode)) { Start-Sleep -Seconds 1 }
+    Remove-Item $PairRequest -Force -ErrorAction SilentlyContinue
+    if (-not (Test-Path $PairCode)) { throw "No pairing code after 60 seconds. See $(Join-Path $Logs 'bridge.log')" }
+    $code = (Get-Content $PairCode -Raw).Trim()
+    Remove-Item $PairCode -Force
+    if ($code.StartsWith('ERROR')) { throw "WhatsApp refused the pairing request: $code" }
+    Write-Host ''
+    Write-Host "PAIRING CODE: $code"
+    Write-Host 'On the phone: WhatsApp > Settings > Linked devices > Link a device > Link with phone number instead, then type this code within 2 minutes.'
+    Write-Host 'Then run: install.ps1 -Status'
+}
+
+function Install-OrUpdate([switch]$OnlyIfNewer) {
+    Assert-SmartAppControlOff
+    Initialize-Data
+    if ($ZipPath) {
+        $tag = 'local-' + (Get-Date -Format 'yyyyMMddHHmmss')
+        $url = $null
+    } else {
+        $release = Get-LatestRelease
+        $tag = $release.Tag
+        $url = $release.Url
+    }
+    $previous = if (Test-Path $Current) { (Get-Item $Current).Target } else { $null }
+    if ($previous -is [array]) { $previous = $previous[0] }
+    if ($OnlyIfNewer -and (Get-CurrentTag) -eq $tag) { return }
+
+    $target = Install-Version $tag $url
+    $wasConnected = [bool](Invoke-BridgeStatus).connected
+    Stop-Bridge
+    Set-CurrentJunction $target
+    Register-Tasks
+    Start-Bridge
+
+    if ($wasConnected) {
+        Start-Sleep -Seconds 20
+        if (-not (Invoke-BridgeStatus).connected -and $previous) {
+            Write-Step "Version $tag did not reconnect: going back to the previous version"
+            Stop-Bridge
+            Set-CurrentJunction $previous
+            Start-Bridge
+            throw "Update to $tag failed; kept the previous version."
+        }
+    }
+    Remove-OldVersions
+    $desktopChanged = Update-ClaudeDesktopConfig
+    if (-not $OnlyIfNewer) { Update-ClaudeCode }
+    Write-Step "WhatsApp MCP $tag is installed"
+    if ($desktopChanged) {
+        Write-Host 'Quit Claude desktop completely (system tray icon > Quit) and reopen it to load the whatsapp tools.'
+    }
+}
+
+function Uninstall-All {
+    Stop-Bridge
+    foreach ($task in @($BridgeTask, $UpdateTask)) {
+        Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
+    }
+    Update-ClaudeDesktopConfig -Remove | Out-Null
+    Update-ClaudeCode -Remove
+    if (Test-Path $Current) { cmd /c rmdir "$Current" | Out-Null }
+    Remove-Item $Versions -Recurse -Force -ErrorAction SilentlyContinue
+    if ($RemoveData) {
+        Remove-Item $Root -Recurse -Force
+        Write-Step 'Removed everything, including the WhatsApp session and messages. Also remove the device in WhatsApp > Linked devices.'
+    } else {
+        Write-Step "Removed. Session and messages kept in $Data (run with -Uninstall -RemoveData to delete them)."
+    }
+}
+
+if ($Uninstall) { Uninstall-All; exit 0 }
+if ($Status) { if (Show-Status) { exit 0 } else { exit 1 } }
+if ($Update) { Install-OrUpdate -OnlyIfNewer; exit 0 }
+if ($Phone) {
+    if (-not (Test-Path $Current)) { Install-OrUpdate }
+    Request-PairingCode
+    exit 0
+}
+Install-OrUpdate
+Start-Sleep -Seconds 10
+if (-not (Invoke-BridgeStatus).connected) {
+    Write-Host ''
+    Write-Host 'Next step: link WhatsApp with  install.ps1 -Phone <number with country code>'
+}
