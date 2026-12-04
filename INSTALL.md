@@ -1,6 +1,8 @@
 # Install the WhatsApp MCP on Windows (instructions for an AI agent)
 
-You are installing a local MCP server that lets the user's Claude read and send their own WhatsApp messages. Follow these steps in order. Run commands in PowerShell (Windows PowerShell 5.1 or PowerShell 7). No administrator rights are needed; everything installs for the current Windows user in `%LOCALAPPDATA%\WhatsAppMCP`.
+You are installing a local MCP server that lets the user's Claude read and send their own WhatsApp messages. Follow these steps in order. No administrator rights are needed; everything installs for the current Windows user in `%LOCALAPPDATA%\WhatsAppMCP`.
+
+Every command below is one line that works the same from PowerShell and from Git Bash (the shell Claude Code often uses on Windows). Run it exactly as written, with its single quotes.
 
 ## 0. Before you start, tell the user
 
@@ -13,18 +15,16 @@ Say this to the user in their language, and get a yes before step 1:
 
 ## 1. Check the machine
 
-```powershell
-[Environment]::OSVersion.Version; $env:PROCESSOR_ARCHITECTURE
+```
+powershell -NoProfile -Command '[Environment]::OSVersion.Version; $env:PROCESSOR_ARCHITECTURE'
 ```
 
 Windows 10 or 11 on x64 (`AMD64`) is required. Stop and tell the user if it is anything else.
 
 ## 2. Install
 
-```powershell
-$installer = Join-Path $env:TEMP 'whatsapp-mcp-install.ps1'
-Invoke-WebRequest https://github.com/Monsieur-Loulou/whatsapp-mcp/releases/latest/download/install.ps1 -OutFile $installer -UseBasicParsing
-powershell -NoProfile -ExecutionPolicy Bypass -File $installer
+```
+powershell -NoProfile -ExecutionPolicy Bypass -Command '$f = Join-Path $env:TEMP "whatsapp-mcp-install.ps1"; Invoke-WebRequest https://github.com/Monsieur-Loulou/whatsapp-mcp/releases/latest/download/install.ps1 -OutFile $f -UseBasicParsing; & $f'
 ```
 
 This takes one to three minutes (it downloads a private Python runtime). Expected end: `WhatsApp MCP v... is installed` and `Next step: link WhatsApp`.
@@ -32,14 +32,14 @@ This takes one to three minutes (it downloads a private Python runtime). Expecte
 If it fails:
 - "Smart App Control is on": tell the user. Turning Smart App Control off is their decision; do not do it for them.
 - Windows Defender quarantines `whatsapp-bridge.exe`: tell the user; it is an unsigned program. Do not change Defender settings yourself.
-- Any other error: show it to the user with the end of `%LOCALAPPDATA%\WhatsAppMCP\data\logs\bridge.log` if it exists.
+- Any other error: show it to the user, with the lines containing `ERROR` or `WARN` at the end of `%LOCALAPPDATA%\WhatsAppMCP\data\logs\bridge.log` if it exists.
 
 ## 3. Link WhatsApp
 
 Ask the user for the phone number of their WhatsApp account, with the country code (for example `+33 6 12 34 56 78`). Then run:
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\WhatsAppMCP\current\install.ps1" -Phone "+33612345678"
+```
+powershell -NoProfile -ExecutionPolicy Bypass -Command '& "$env:LOCALAPPDATA\WhatsAppMCP\current\install.ps1" -Phone "+33612345678"'
 ```
 
 It prints `PAIRING CODE: XXXX-XXXX` within a minute. Show the code to the user at once, with these steps (the code expires after about 2 minutes):
@@ -52,11 +52,11 @@ WhatsApp also sends a notification on the phone that opens the same screen.
 
 When the user says it is done, check:
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\WhatsAppMCP\current\install.ps1" -Status
+```
+powershell -NoProfile -ExecutionPolicy Bypass -Command '& "$env:LOCALAPPDATA\WhatsAppMCP\current\install.ps1" -Status'
 ```
 
-Expected: `WhatsApp is linked and connected`. If the code expired, run the `-Phone` command again for a new one.
+Expected: `WhatsApp is linked and connected`. It can take up to a minute. If the code expired, run the `-Phone` command again for a new one.
 
 ## 4. Load the tools in Claude
 
@@ -69,6 +69,7 @@ The first sync of older messages can take several minutes. Then ask Claude, for 
 ## Later
 
 - Updates install themselves every day at 12:30 (or at the next logon). Nothing to do.
-- Status: `install.ps1 -Status` (in `%LOCALAPPDATA%\WhatsAppMCP\current`).
-- Remove: `install.ps1 -Uninstall` keeps the messages; add `-RemoveData` to delete them too. Then remove the device in WhatsApp > Linked devices.
+- Status: the `-Status` command above.
+- Remove: the same command with `-Uninstall` instead of `-Status` keeps the messages; `-Uninstall -RemoveData` deletes them too. Quit Claude desktop first. Then remove the device in WhatsApp > Linked devices.
+- If WhatsApp gets unlinked (device removed on the phone), run the `-Phone` command again.
 - Sending voice notes needs FFmpeg on the PATH (`winget install Gyan.FFmpeg`); everything else works without it.

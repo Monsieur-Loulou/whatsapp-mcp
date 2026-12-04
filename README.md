@@ -14,8 +14,8 @@ It installs everything for your Windows user, asks for your phone number, and gi
 
 Without an AI agent, open PowerShell and run:
 
-```powershell
-irm https://github.com/Monsieur-Loulou/whatsapp-mcp/releases/latest/download/install.ps1 -OutFile $env:TEMP\whatsapp-mcp-install.ps1; powershell -ExecutionPolicy Bypass -File $env:TEMP\whatsapp-mcp-install.ps1
+```
+powershell -NoProfile -ExecutionPolicy Bypass -Command '$f = Join-Path $env:TEMP "whatsapp-mcp-install.ps1"; Invoke-WebRequest https://github.com/Monsieur-Loulou/whatsapp-mcp/releases/latest/download/install.ps1 -OutFile $f -UseBasicParsing; & $f'
 ```
 
 then follow [INSTALL.md](INSTALL.md) from step 3.

@@ -50,6 +50,9 @@ func TestReadPairingRequestAndWriteCode(t *testing.T) {
 	if got := readPairingRequest(req); got != "+33 6 12 34 56 78" {
 		t.Fatalf("request = %q", got)
 	}
+	if _, err := os.Stat(req); !os.IsNotExist(err) {
+		t.Fatal("the request file must be consumed once read")
+	}
 	code := filepath.Join(dir, "pairing-code")
 	writePairingCode(code, "ABCD-EFGH")
 	data, _ := os.ReadFile(code)
@@ -67,5 +70,32 @@ func TestTokenFileModeCheckDependsOnPlatform(t *testing.T) {
 	}
 	if runtime.GOOS != "windows" && err == nil {
 		t.Fatal("a group-readable token file must be refused outside windows")
+	}
+}
+
+func TestLoggedTextHidesMessagesInFileMode(t *testing.T) {
+	t.Cleanup(func() { logMessageText = true })
+	if got := loggedText("hello"); got != "hello" {
+		t.Fatalf("console mode = %q", got)
+	}
+	logMessageText = false
+	if got := loggedText("héllo"); got != "<5 characters>" {
+		t.Fatalf("file mode = %q", got)
+	}
+}
+
+func TestRotateLogFileKeepsOnePreviousLog(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bridge.log")
+	os.WriteFile(path, []byte("0123456789"), 0600)
+	rotateLogFile(path, 100)
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal("a small log must stay in place")
+	}
+	rotateLogFile(path, 5)
+	if _, err := os.Stat(path + ".1"); err != nil {
+		t.Fatal("a large log must move to .1")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("the current log must start empty")
 	}
 }

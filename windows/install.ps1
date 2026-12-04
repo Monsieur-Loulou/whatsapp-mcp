@@ -64,6 +64,19 @@ function Get-LatestRelease {
     [pscustomobject]@{ Tag = $release.tag_name; Url = $asset.browser_download_url }
 }
 
+function Get-ReleaseNumber($Tag) {
+    # Tags read v<date>-<run number>: only a higher run number is newer.
+    if ($Tag -match '-(\d+)$') { return [int]$Matches[1] }
+    return 0
+}
+
+function Get-CurrentTarget {
+    if (-not (Test-Path $Current)) { return $null }
+    $target = (Get-Item $Current).Target
+    if ($target -is [array]) { $target = $target[0] }
+    return $target
+}
+
 function Get-CurrentTag {
     $file = Join-Path $Current 'VERSION'
     if (Test-Path $file) { return (Get-Content $file -Raw).Trim() }
@@ -260,26 +273,41 @@ function Test-VersionInUse($Dir) {
 }
 
 function Remove-OldVersions {
-    $keep = (Get-Item $Current).Target
-    if ($keep -is [array]) { $keep = $keep[0] }
+    $keep = Get-CurrentTarget
     Get-ChildItem $Versions -Directory | Where-Object { $_.FullName -ne $keep } | ForEach-Object {
         # A version an open Claude window still runs stays whole until a later run.
         if (-not (Test-VersionInUse $_.FullName)) { Remove-Item $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }
 
+function Wait-BridgeStatus($Seconds) {
+    # The bridge serves its API only once connected, after fetching WhatsApp's version.
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    do {
+        $state = Invoke-BridgeStatus
+        if ($state -and $state.connected) { return $state }
+        Start-Sleep -Seconds 3
+    } while ((Get-Date) -lt $deadline)
+    return $state
+}
+
 function Show-Status {
     $state = Invoke-BridgeStatus
+    if (-not $state) {
+        Start-Bridge
+        $state = Wait-BridgeStatus 45
+    }
     if ($state -and $state.connected) {
         Write-Host "WhatsApp is linked and connected ($($state.own_jid))."
         return $true
     }
-    if ($state) {
-        Write-Host 'The bridge runs but WhatsApp is not connected. Check the internet connection, then the bridge log.'
+    if ($state -and -not $state.paired) {
+        Write-Host 'WhatsApp is no longer linked (the device was removed on the phone). Link it again with: install.ps1 -Phone <number with country code>'
+    } elseif ($state) {
+        Write-Host 'WhatsApp is linked but not connected. Check the internet connection and try again in a few minutes.'
     } else {
-        Write-Host 'WhatsApp is not linked yet, or the bridge is not running. Link it with: install.ps1 -Phone <your number with country code>'
+        Write-Host 'WhatsApp is not linked yet, or not connected. Link it with: install.ps1 -Phone <number with country code>'
     }
-    Write-Host "Bridge log: $(Join-Path $Logs 'bridge.log')"
     return $false
 }
 
@@ -291,14 +319,21 @@ function Request-PairingCode {
     if ((Invoke-BridgeStatus).connected) { Write-Host 'WhatsApp is already linked.'; return }
     Stop-Bridge
     Remove-Item $PairCode -Force -ErrorAction SilentlyContinue
-    Write-Utf8File $PairRequest $digits
-    Start-Bridge
-    $deadline = (Get-Date).AddSeconds(60)
-    while ((Get-Date) -lt $deadline -and -not (Test-Path $PairCode)) { Start-Sleep -Seconds 1 }
-    Remove-Item $PairRequest -Force -ErrorAction SilentlyContinue
-    if (-not (Test-Path $PairCode)) { throw "No pairing code after 60 seconds. See $(Join-Path $Logs 'bridge.log')" }
+    try {
+        Write-Utf8File $PairRequest $digits
+        Start-Bridge
+        $deadline = (Get-Date).AddSeconds(60)
+        while ((Get-Date) -lt $deadline -and -not (Test-Path $PairCode)) { Start-Sleep -Seconds 1 }
+    } finally {
+        Remove-Item $PairRequest -Force -ErrorAction SilentlyContinue
+    }
+    if (-not (Test-Path $PairCode)) { throw 'No pairing code after 60 seconds. Check the internet connection, then try again.' }
     $code = (Get-Content $PairCode -Raw).Trim()
     Remove-Item $PairCode -Force
+    if ($code -eq 'ALREADY_LINKED') {
+        Write-Host 'WhatsApp is already linked on this PC. Run install.ps1 -Status; to link another account, uninstall with -RemoveData first.'
+        return
+    }
     if ($code.StartsWith('ERROR')) { throw "WhatsApp refused the pairing request: $code" }
     Write-Host ''
     Write-Host "PAIRING CODE: $code"
@@ -317,11 +352,24 @@ function Install-OrUpdate([switch]$OnlyIfNewer) {
         $tag = $release.Tag
         $url = $release.Url
     }
-    $previous = if (Test-Path $Current) { (Get-Item $Current).Target } else { $null }
-    if ($previous -is [array]) { $previous = $previous[0] }
-    if ($OnlyIfNewer -and (Get-CurrentTag) -eq $tag) { return }
+    $previous = Get-CurrentTarget
+    $rejected = Join-Path $Data 'rejected-releases'
+    if ($OnlyIfNewer) {
+        if ((Get-ReleaseNumber $tag) -le (Get-ReleaseNumber (Get-CurrentTag))) { return }
+        if ((Test-Path $rejected) -and ((Get-Content $rejected) -contains $tag)) { return }
+    }
 
     $target = Install-Version $tag $url
+    # The new server must at least import before Claude is pointed at it.
+    $python = Join-Path $target 'server\.venv\Scripts\python.exe'
+    Push-Location (Join-Path $target 'server')
+    $saved = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { & $python -c 'import main' 2>&1 | Out-Null } finally { Pop-Location; $ErrorActionPreference = $saved }
+    if ($LASTEXITCODE -ne 0) {
+        Add-Content $rejected $tag
+        throw "Release $tag fails to start its MCP server; kept the current version."
+    }
     $wasConnected = [bool](Invoke-BridgeStatus).connected
     Stop-Bridge
     Set-CurrentJunction $target
@@ -329,8 +377,8 @@ function Install-OrUpdate([switch]$OnlyIfNewer) {
     Start-Bridge
 
     if ($wasConnected) {
-        Start-Sleep -Seconds 20
-        if (-not (Invoke-BridgeStatus).connected -and $previous) {
+        if (-not (Wait-BridgeStatus 90).connected -and $previous) {
+            Add-Content $rejected $tag
             Write-Step "Version $tag did not reconnect: going back to the previous version"
             Stop-Bridge
             Set-CurrentJunction $previous
@@ -348,6 +396,10 @@ function Install-OrUpdate([switch]$OnlyIfNewer) {
 }
 
 function Uninstall-All {
+    $active = Get-CurrentTarget
+    if ($active -and (Test-VersionInUse $active)) {
+        throw 'Claude is still using the WhatsApp tools. Quit Claude desktop (system tray icon > Quit), then run this again.'
+    }
     Stop-Bridge
     foreach ($task in @($BridgeTask, $UpdateTask)) {
         Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
@@ -366,15 +418,19 @@ function Uninstall-All {
 
 if ($Uninstall) { Uninstall-All; exit 0 }
 if ($Status) { if (Show-Status) { exit 0 } else { exit 1 } }
-if ($Update) { Install-OrUpdate -OnlyIfNewer; exit 0 }
+if ($Update) {
+    New-Item -ItemType Directory -Force -Path $Logs | Out-Null
+    Start-Transcript -Path (Join-Path $Logs 'update.log') -Append | Out-Null
+    try { Install-OrUpdate -OnlyIfNewer } finally { Stop-Transcript | Out-Null }
+    exit 0
+}
 if ($Phone) {
     if (-not (Test-Path $Current)) { Install-OrUpdate }
     Request-PairingCode
     exit 0
 }
 Install-OrUpdate
-Start-Sleep -Seconds 10
-if (-not (Invoke-BridgeStatus).connected) {
+if (-not (Wait-BridgeStatus 20).connected) {
     Write-Host ''
     Write-Host 'Next step: link WhatsApp with  install.ps1 -Phone <number with country code>'
 }

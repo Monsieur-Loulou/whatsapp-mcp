@@ -20,6 +20,7 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -1326,10 +1327,14 @@ func main() {
 
 	// A bridge started without a console (Windows scheduled task) logs to a file.
 	if logFile := os.Getenv("WHATSAPP_LOG_FILE"); logFile != "" {
+		rotateLogFile(logFile, maxLogFileBytes)
 		if f, err := os.OpenFile(logFile, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600); err == nil {
 			os.Stdout = f
 			os.Stderr = f
+			debug.SetCrashOutput(f, debug.CrashOptions{})
 		}
+		// A log file may be read by an AI agent: keep third-party text out of it.
+		logMessageText = false
 	}
 
 	// Set up logger
@@ -1423,6 +1428,10 @@ func main() {
 
 		case *events.LoggedOut:
 			logger.Warnf("Device logged out, please scan QR code to log in again")
+			if os.Getenv("WHATSAPP_PAIRING_REQUEST_FILE") != "" {
+				// Unattended: stop, so the next start reports "not linked" and install.ps1 -Phone can pair again.
+				os.Exit(1)
+			}
 
 		case *events.ClientOutdated:
 			// whatsmeow does not reconnect after a 405. launchd restarts the
@@ -1436,6 +1445,18 @@ func main() {
 		}
 	})
 
+	// Unattended install (Windows task): a pairing request is a phone number to pair
+	// with; without one, an unlinked bridge stops at once instead of polling WhatsApp.
+	pairRequestFile := os.Getenv("WHATSAPP_PAIRING_REQUEST_FILE")
+	pairPhone := readPairingRequest(pairRequestFile)
+	if pairRequestFile != "" && client.Store.ID != nil && pairPhone != "" {
+		writePairingCode(os.Getenv("WHATSAPP_PAIRING_CODE_FILE"), "ALREADY_LINKED")
+	}
+	if pairRequestFile != "" && client.Store.ID == nil && pairPhone == "" {
+		logger.Infof("WhatsApp is not linked: run install.ps1 -Phone <number> to get a pairing code")
+		return
+	}
+
 	// Connect with WhatsApp's current version, not the one built into whatsmeow.
 	if err := useLatestClientVersion(fetchLatestClientVersion); err != nil {
 		logger.Warnf("Failed to fetch the current WhatsApp version: %v", err)
@@ -1447,13 +1468,6 @@ func main() {
 	// Connect to WhatsApp
 	if client.Store.ID == nil {
 		// No ID stored, this is a new client, need to pair with phone
-		pairRequestFile := os.Getenv("WHATSAPP_PAIRING_REQUEST_FILE")
-		pairPhone := readPairingRequest(pairRequestFile)
-		if pairRequestFile != "" && pairPhone == "" {
-			// Unattended install (Windows task): show nothing to nobody, wait for install.ps1 -Phone.
-			logger.Infof("WhatsApp is not linked: run install.ps1 -Phone <number> to get a pairing code")
-			return
-		}
 		qrChan, _ := client.GetQRChannel(context.Background())
 		err = client.Connect()
 		if err != nil {
@@ -1717,7 +1731,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				}
 
 				// Log the message content for debugging
-				logger.Infof("Message content: %v, Media Type: %v", content, mediaType)
+				logger.Infof("Message content: %v, Media Type: %v", loggedText(content), mediaType)
 
 				// Skip messages with no content and no media
 				if content == "" && mediaType == "" {
@@ -1778,10 +1792,10 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					// Log successful message storage
 					if mediaType != "" {
 						logger.Infof("Stored message: [%s] %s -> %s: [%s: %s] %s",
-							timestamp.Format("2006-01-02 15:04:05"), sender, chatJID, mediaType, filename, content)
+							timestamp.Format("2006-01-02 15:04:05"), sender, chatJID, mediaType, filename, loggedText(content))
 					} else {
 						logger.Infof("Stored message: [%s] %s -> %s: %s",
-							timestamp.Format("2006-01-02 15:04:05"), sender, chatJID, content)
+							timestamp.Format("2006-01-02 15:04:05"), sender, chatJID, loggedText(content))
 					}
 				}
 			}
@@ -2001,6 +2015,8 @@ func readPairingRequest(path string) string {
 	if err != nil {
 		return ""
 	}
+	// One request, one attempt: a leftover file must not prompt the phone at every start.
+	os.Remove(path)
 	return strings.TrimSpace(string(data))
 }
 
@@ -2050,4 +2066,23 @@ func loadEnvFile(path string) error {
 		}
 	}
 	return nil
+}
+
+const maxLogFileBytes = 10 << 20
+
+// logMessageText is false when logs go to a file, so message text stays out of it.
+var logMessageText = true
+
+func loggedText(text string) string {
+	if logMessageText {
+		return text
+	}
+	return fmt.Sprintf("<%d characters>", utf8.RuneCountInString(text))
+}
+
+// rotateLogFile keeps one previous log once the file passes limit bytes.
+func rotateLogFile(path string, limit int64) {
+	if info, err := os.Stat(path); err == nil && info.Size() > limit {
+		os.Rename(path, path+".1")
+	}
 }
