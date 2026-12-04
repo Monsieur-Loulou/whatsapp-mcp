@@ -94,7 +94,10 @@ jobs:
           $env:WHATSAPP_MESSAGES_DB_PATH = Join-Path $root 'data\store\messages.db'
           $env:WHATSAPP_MEDIA_ROOT = Join-Path $root 'data\outbox'
           $init = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}'
+          # Windows PowerShell turns the server's stderr logs into errors under 'Stop'.
+          $ErrorActionPreference = 'Continue'
           $out = $init | & $py (Join-Path $root 'current\server\main.py') 2>$null
+          $ErrorActionPreference = 'Stop'
           if (-not ($out -match '"serverInfo"')) { throw "the installed MCP server did not answer initialize: $out" }
           powershell -NoProfile -ExecutionPolicy Bypass -File windows/install.ps1 -Uninstall -RemoveData
           if ($LASTEXITCODE -ne 0) { throw "uninstall failed: $LASTEXITCODE" }
