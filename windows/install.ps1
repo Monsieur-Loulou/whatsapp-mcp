@@ -132,7 +132,13 @@ function Install-Version($Tag, $Url) {
     Remove-Item $zip -Force
     Write-Step 'Installing Python and the MCP server dependencies'
     $uv = Join-Path $target 'uv.exe'
-    & $uv sync --frozen --no-dev --project (Join-Path $target 'server') --python-preference only-managed --quiet
+    $saved = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $uv sync --frozen --no-dev --project (Join-Path $target 'server') --python-preference only-managed --quiet 2>&1 | ForEach-Object { "$_" }
+    } finally {
+        $ErrorActionPreference = $saved
+    }
     if ($LASTEXITCODE -ne 0) { throw "uv sync failed with code $LASTEXITCODE" }
     Write-Utf8File $ready $Tag
     return $target
@@ -146,10 +152,12 @@ function Set-CurrentJunction($Target) {
 function Register-Tasks {
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -StartWhenAvailable
-    $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
+    # The real account name: $env:USERDOMAIN reads WORKGROUP in some sessions (SSH).
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
 
     # Started at logon, then every 5 minutes: a stopped bridge comes back, a running one is left alone.
-    $logon = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+    $logon = New-ScheduledTaskTrigger -AtLogOn -User $user
     $repeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)
     $bridge = New-ScheduledTaskAction -Execute (Join-Path $Current 'whatsapp-bridge.exe') -WorkingDirectory $Data
     Register-ScheduledTask -TaskName $BridgeTask -Action $bridge -Trigger @($logon, $repeat) -Settings $settings -Principal $principal -Force | Out-Null
@@ -174,14 +182,16 @@ function Get-ServerEntry {
 }
 
 function Get-ClaudeConfigFiles {
-    # Claude desktop reads %APPDATA%\Claude, or its package folder when installed as MSIX.
-    $dirs = @()
+    # Claude desktop reads %APPDATA%\Claude. An MSIX install may keep its own copy in its
+    # package folder: update that copy only when it exists. Creating that folder makes the
+    # app move all its data there, so never create it.
+    $files = @()
     Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Packages') -Directory -Filter 'Claude_*' -ErrorAction SilentlyContinue | ForEach-Object {
-        $dirs += Join-Path $_.FullName 'LocalCache\Roaming\Claude'
+        $file = Join-Path $_.FullName 'LocalCache\Roaming\Claude\claude_desktop_config.json'
+        if (Test-Path $file) { $files += $file }
     }
-    $classic = Join-Path $env:APPDATA 'Claude'
-    if ((Test-Path $classic) -or $dirs.Count -eq 0) { $dirs += $classic }
-    $dirs | ForEach-Object { Join-Path $_ 'claude_desktop_config.json' }
+    $files += Join-Path $env:APPDATA 'Claude\claude_desktop_config.json'
+    $files
 }
 
 function Update-ClaudeDesktopConfig([switch]$Remove) {
@@ -221,21 +231,40 @@ function Update-ClaudeDesktopConfig([switch]$Remove) {
 function Update-ClaudeCode([switch]$Remove) {
     $claude = Get-Command claude -ErrorAction SilentlyContinue
     if (-not $claude) { return }
-    & $claude.Source mcp remove whatsapp -s user 2>$null | Out-Null
-    if ($Remove) { return }
-    $entry = Get-ServerEntry
-    $envArgs = @()
-    foreach ($key in $entry.env.Keys) { $envArgs += @('-e', "$key=$($entry.env[$key])") }
-    & $claude.Source mcp add whatsapp -s user @envArgs -- $entry.command $entry.args[0] | Out-Null
-    if ($LASTEXITCODE -eq 0) { Write-Step 'Added the whatsapp server to Claude Code' }
+    # Windows PowerShell turns a native command's stderr into a terminating error under 'Stop'.
+    $saved = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $claude.Source mcp remove whatsapp -s user 2>&1 | Out-Null
+        if ($Remove) { return }
+        $entry = Get-ServerEntry
+        $envArgs = @()
+        foreach ($key in $entry.env.Keys) { $envArgs += @('-e', "$key=$($entry.env[$key])") }
+        & $claude.Source mcp add whatsapp -s user @envArgs -- $entry.command $entry.args[0] 2>&1 | Out-Null
+        if ($LASTEXITCODE -eq 0) { Write-Step 'Added the whatsapp server to Claude Code' }
+        else { Write-Host 'Could not add the server to Claude Code; Claude desktop is configured.' }
+    } finally {
+        $ErrorActionPreference = $saved
+    }
+}
+
+function Test-VersionInUse($Dir) {
+    # A running program's file cannot be opened for exclusive write. Claude starts the
+    # server through the 'current' junction, so the path alone cannot tell which version runs.
+    foreach ($exe in @('server\.venv\Scripts\python.exe', 'whatsapp-bridge.exe')) {
+        $path = Join-Path $Dir $exe
+        if (-not (Test-Path $path)) { continue }
+        try { ([IO.File]::Open($path, 'Open', 'ReadWrite', 'None')).Close() } catch { return $true }
+    }
+    return $false
 }
 
 function Remove-OldVersions {
     $keep = (Get-Item $Current).Target
     if ($keep -is [array]) { $keep = $keep[0] }
     Get-ChildItem $Versions -Directory | Where-Object { $_.FullName -ne $keep } | ForEach-Object {
-        # A version still used by an open Claude window stays locked: it goes on a later run.
-        Remove-Item $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        # A version an open Claude window still runs stays whole until a later run.
+        if (-not (Test-VersionInUse $_.FullName)) { Remove-Item $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }
 
