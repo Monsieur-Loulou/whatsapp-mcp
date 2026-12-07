@@ -18,6 +18,7 @@ be delivered twice: the eventId stays the same, so clients deduplicate by it, as
 from __future__ import annotations
 
 import logging
+import sqlite3
 import time
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -158,17 +159,21 @@ def parse_cursor(cursor: str) -> tuple[int, int]:
         raise MCPError(INVALID_PARAMS, "Invalid cursor") from None
 
 
-BRIDGE_TOO_OLD = MCPError(
-    UNSUPPORTED, "Unsupported", {"feature": "bridge", "reason": "the WhatsApp bridge must be updated and restarted"}
-)
+def _bridge_too_old() -> MCPError:
+    return MCPError(
+        UNSUPPORTED, "Unsupported", {"feature": "bridge", "reason": "the WhatsApp bridge must be updated and restarted"}
+    )
 
 
 def _latest_rowid() -> int:
     """The newest rowid; raises Unsupported when the bridge does not mark live messages yet."""
     with closing(whatsapp._connect_read_only(whatsapp.MESSAGES_DB_PATH)) as conn:
         columns = {row[0] for row in conn.execute("SELECT name FROM pragma_table_info('messages')")}
+        if not columns:
+            # The bridge is creating the store: a passing state, not an old bridge.
+            raise sqlite3.OperationalError("no such table: messages")
         if "live" not in columns:
-            raise BRIDGE_TOO_OLD
+            raise _bridge_too_old()
         return conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM messages").fetchone()[0]
 
 
@@ -336,8 +341,10 @@ class WhatsAppEvents(Extension):
             raise MCPError(RESOURCE_EXHAUSTED, "ResourceExhausted", {"limit": "subscriptions", "max": MAX_STREAMS})
         self._streams += 1
         try:
+            # Checks the bridge before confirming, whatever the cursor.
+            latest, now = await anyio.to_thread.run_sync(start_position)
             if rowid is None:
-                rowid, seen = await anyio.to_thread.run_sync(start_position)
+                rowid, seen = latest, now
             await self._serve(ctx, params, chat_jid, rowid, seen)
         finally:
             self._streams -= 1
@@ -364,7 +371,7 @@ class WhatsAppEvents(Extension):
             try:
                 batch = await anyio.to_thread.run_sync(read_events, rowid, seen, chat_jid, MAX_EVENTS, max_age_ms)
             except MCPError as error:
-                # Not transient (a bridge rolled back to a version without live marks): end the subscription.
+                # Not transient (the store lost its live column): end the subscription.
                 await _notify(
                     ctx,
                     "notifications/events/terminated",

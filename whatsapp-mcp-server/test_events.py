@@ -120,9 +120,12 @@ class EventsTests(FixtureStores):
             with self.assertRaises(MCPError) as error:
                 request()
             self.assertEqual(error.exception.code, -32026)
-        with self.assertRaises(MCPError) as error:
-            anyio.run(self.extension.stream, FakeContext(), events.StreamEventsParams(name=events.EVENT_NAME))
-        self.assertEqual(error.exception.code, -32026)
+        for stream_cursor in (None, cursor):
+            ctx = FakeContext()
+            with self.assertRaises(MCPError) as error:
+                anyio.run(self.extension.stream, ctx, events.StreamEventsParams(name=events.EVENT_NAME, cursor=stream_cursor))
+            self.assertEqual(error.exception.code, -32026)
+            self.assertEqual(ctx.sent, [])  # no confirmation before the error
         self.assertEqual(self.extension._streams, 0)
 
     def test_an_open_stream_ends_when_the_bridge_loses_live_marks(self):
