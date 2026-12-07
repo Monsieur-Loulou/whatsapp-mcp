@@ -69,6 +69,8 @@ if MCP_TRANSPORT == "streamable-http":
             issuer_url="http://127.0.0.1:8082",
             resource_server_url="http://127.0.0.1:8082/mcp",
             required_scopes=[],
+            # The verifier compares one local token; there is no audience to check.
+            validate_token_resource=False,
         ),
     )
 
@@ -471,7 +473,7 @@ def _exit_when_orphaned(poll_seconds: float = 2.0) -> None:
     """Dead man's switch: shut down if the parent process dies.
 
     When the MCP client that launched this server exits, this process gets
-    re-parented (to launchd/PID 1 on macOS). FastMCP's stdio loop does not
+    re-parented (to launchd/PID 1 on macOS). The SDK's stdio loop does not
     notice and busy-loops on the broken pipe, pinning the CPU. We watch the
     parent here and exit cleanly the moment it changes.
     """
