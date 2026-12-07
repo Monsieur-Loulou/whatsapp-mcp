@@ -141,6 +141,9 @@ func migrateMessageStore(db *sql.DB) error {
 		return err
 	}
 	_, err = db.Exec("ALTER TABLE messages ADD COLUMN live INTEGER NOT NULL DEFAULT 0")
+	if err != nil && strings.Contains(err.Error(), "duplicate column name") {
+		return nil // another bridge starting at the same moment added it first
+	}
 	return err
 }
 
@@ -167,8 +170,14 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 		return nil
 	}
 
+	// A history sync never overwrites a message already stored: replacing it would give it a
+	// new rowid and clear its live flag, so a live message not yet reported would be lost.
+	insert := "INSERT OR REPLACE"
+	if !live {
+		insert = "INSERT OR IGNORE"
+	}
 	_, err := store.db.Exec(
-		`INSERT OR REPLACE INTO messages 
+		insert+` INTO messages 
 		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length, live) 
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, chatJID, sender, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, live,

@@ -116,9 +116,29 @@ class EventsTests(FixtureStores):
                 "INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me) VALUES (?, ?, ?, ?, ?, 0)",
                 ("NEW", DIRECT, "15550000002", "after", sent_at()),
             )
+        for request in (lambda: self.poll(), lambda: self.poll(cursor)):
+            with self.assertRaises(MCPError) as error:
+                request()
+            self.assertEqual(error.exception.code, -32026)
         with self.assertRaises(MCPError) as error:
-            self.poll(cursor)
+            anyio.run(self.extension.stream, FakeContext(), events.StreamEventsParams(name=events.EVENT_NAME))
         self.assertEqual(error.exception.code, -32026)
+        self.assertEqual(self.extension._streams, 0)
+
+    def test_an_open_stream_ends_when_the_bridge_loses_live_marks(self):
+        cursor = self.poll()["cursor"]
+        ctx = FakeContext()
+
+        async def during():
+            await anyio.sleep(0.2)
+            with closing(sqlite3.connect(self.messages_db)) as conn, conn:
+                conn.execute("ALTER TABLE messages DROP COLUMN live")
+            await anyio.sleep(1.5)
+
+        self.stream(ctx, events.StreamEventsParams(name=events.EVENT_NAME, cursor=cursor), during)
+        self.assertEqual(ctx.sent[-1][0], "notifications/events/terminated")
+        self.assertEqual(ctx.sent[-1][1]["error"]["code"], -32026)
+        self.assertEqual(self.extension._streams, 0)
 
     def test_status_posts_and_channels_are_not_messages(self):
         cursor = self.poll()["cursor"]

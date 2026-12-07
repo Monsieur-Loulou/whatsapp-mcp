@@ -71,3 +71,30 @@ func TestStoreMessageRecordsWhetherTheMessageIsLive(t *testing.T) {
 		t.Fatal("live flag not recorded")
 	}
 }
+
+func TestHistorySyncKeepsAStoredLiveMessage(t *testing.T) {
+	db, err := sql.Open("sqlite3", "file:"+filepath.Join(t.TempDir(), "messages.db")+"?_foreign_keys=on")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(messageStoreSchema); err != nil {
+		t.Fatal(err)
+	}
+	store := &MessageStore{db: db}
+	defer store.Close()
+	if err := store.StoreChat("1@s.whatsapp.net", "chat", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	var before, after int64
+	if err := store.StoreMessage("M", "1@s.whatsapp.net", "1", "live text", time.Now(), false, "", "", "", nil, nil, nil, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	db.QueryRow("SELECT rowid FROM messages WHERE id = 'M'").Scan(&before)
+	if err := store.StoreMessage("M", "1@s.whatsapp.net", "1", "history text", time.Now(), false, "", "", "", nil, nil, nil, 0, false); err != nil {
+		t.Fatal(err)
+	}
+	db.QueryRow("SELECT rowid FROM messages WHERE id = 'M'").Scan(&after)
+	if liveFlag(t, db, "M") != 1 || before != after {
+		t.Fatalf("history sync replaced a live message (rowid %d -> %d)", before, after)
+	}
+}

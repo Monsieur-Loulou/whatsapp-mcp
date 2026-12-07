@@ -18,7 +18,6 @@ be delivered twice: the eventId stays the same, so clients deduplicate by it, as
 from __future__ import annotations
 
 import logging
-import sqlite3
 import time
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -159,8 +158,17 @@ def parse_cursor(cursor: str) -> tuple[int, int]:
         raise MCPError(INVALID_PARAMS, "Invalid cursor") from None
 
 
+BRIDGE_TOO_OLD = MCPError(
+    UNSUPPORTED, "Unsupported", {"feature": "bridge", "reason": "the WhatsApp bridge must be updated and restarted"}
+)
+
+
 def _latest_rowid() -> int:
+    """The newest rowid; raises Unsupported when the bridge does not mark live messages yet."""
     with closing(whatsapp._connect_read_only(whatsapp.MESSAGES_DB_PATH)) as conn:
+        columns = {row[0] for row in conn.execute("SELECT name FROM pragma_table_info('messages')")}
+        if "live" not in columns:
+            raise BRIDGE_TOO_OLD
         return conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM messages").fetchone()[0]
 
 
@@ -255,14 +263,7 @@ def read_events(
     params.append(SCAN_LIMIT + 1)
     # Rows up to last_rowid only: rows stored meanwhile get higher rowids and wait for the next read.
     with closing(whatsapp._connect_read_only(whatsapp.MESSAGES_DB_PATH)) as conn:
-        try:
-            rows = conn.execute(query, params).fetchall()
-        except sqlite3.OperationalError as error:
-            if "live" not in str(error):
-                raise
-            raise MCPError(
-                UNSUPPORTED, "Unsupported", {"feature": "bridge", "reason": "the WhatsApp bridge must be updated and restarted"}
-            ) from None
+        rows = conn.execute(query, params).fetchall()
 
     # A partial read keeps the old read time: the rest of the backlog is judged against it.
     batch = Batch(rowid=after_rowid, seen=seen, has_more=len(rows) > SCAN_LIMIT)
@@ -362,6 +363,14 @@ class WhatsAppEvents(Extension):
         while True:
             try:
                 batch = await anyio.to_thread.run_sync(read_events, rowid, seen, chat_jid, MAX_EVENTS, max_age_ms)
+            except MCPError as error:
+                # Not transient (a bridge rolled back to a version without live marks): end the subscription.
+                await _notify(
+                    ctx,
+                    "notifications/events/terminated",
+                    {"error": {"code": error.code, "message": error.message, "data": error.data}, "_meta": meta},
+                )
+                return
             except Exception as error:  # a store missing at logon or locked by the bridge: report, keep the stream
                 if last_error is None or time.monotonic() - last_error >= heartbeat_ms / 1000:
                     await _notify(
