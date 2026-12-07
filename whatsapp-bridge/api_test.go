@@ -86,7 +86,7 @@ func newTestBridge(t *testing.T) (*whatsmeow.Client, *MessageStore, http.Handler
 	}
 	for _, message := range messages {
 		if err := messageStore.StoreMessage(message.id, message.chat, message.sender, message.content, now, message.fromMe,
-			"", "", "", nil, nil, nil, 0); err != nil {
+			"", "", "", nil, nil, nil, 0, true); err != nil {
 			t.Fatal(err)
 		}
 	}

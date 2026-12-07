@@ -49,13 +49,16 @@ class EventsTests(FixtureStores):
     def setUp(self):
         super().setUp()
         self.extension = events.WhatsAppEvents()
+        # The bridge's migration: rows stored before it are not live.
+        with closing(sqlite3.connect(self.messages_db)) as conn, conn:
+            conn.execute("ALTER TABLE messages ADD COLUMN live INTEGER NOT NULL DEFAULT 0")
 
-    def store(self, message_id, chat_jid, content, timestamp, is_from_me=0):
+    def store(self, message_id, chat_jid, content, timestamp, is_from_me=0, live=1):
         with closing(sqlite3.connect(self.messages_db)) as conn, conn:
             conn.execute(
-                "INSERT OR REPLACE INTO messages (id, chat_jid, sender, content, timestamp, is_from_me, media_type)"
-                " VALUES (?, ?, ?, ?, ?, ?, '')",
-                (message_id, chat_jid, chat_jid.split("@")[0], content, timestamp, is_from_me),
+                "INSERT OR REPLACE INTO messages (id, chat_jid, sender, content, timestamp, is_from_me, media_type, live)"
+                " VALUES (?, ?, ?, ?, ?, ?, '', ?)",
+                (message_id, chat_jid, chat_jid.split("@")[0], content, timestamp, is_from_me, live),
             )
 
     def poll(self, cursor=None, ctx=None, max_age_ms=None, max_events=None, **arguments):
@@ -85,6 +88,7 @@ class EventsTests(FixtureStores):
         self.assertEqual(event["eventId"], f"{DIRECT}/N1")
         self.assertIn("new message", MARKER.fullmatch(event["data"]["text"]).group(2))
         self.assertIn("Mallory Book", MARKER.fullmatch(event["data"]["senderName"]).group(2))
+        self.assertIn("UNTRUSTED", MARKER.fullmatch(event["data"]["chatName"]).group(2).upper())
         self.assertFalse(event["data"]["isGroup"])
         self.assertFalse(event["data"]["textTruncated"])
         self.assertEqual(self.poll(second["cursor"])["events"], [])
@@ -98,11 +102,23 @@ class EventsTests(FixtureStores):
 
     def test_messages_queued_while_offline_are_delivered_but_history_sync_is_not(self):
         cursor = self.poll()["cursor"]
-        self.store("QUEUED", DIRECT, "sent before the subscription, stored after", sent_at(-600))
-        self.store("OLD", DIRECT, "from last year", "2025-10-12 07:00:00+02:00")
+        self.store("QUEUED", DIRECT, "queued three days while the bridge was down", sent_at(-3 * 86400))
+        self.store("SYNCED", DIRECT, "restored by a fresh pairing", sent_at(-3600), live=0)
         result = self.poll(cursor)
         self.assertEqual(self.ids(result), ["QUEUED"])
         self.assertFalse(result["truncated"])
+
+    def test_a_bridge_without_the_live_column_is_reported(self):
+        cursor = self.poll()["cursor"]
+        with closing(sqlite3.connect(self.messages_db)) as conn, conn:
+            conn.execute("ALTER TABLE messages DROP COLUMN live")
+            conn.execute(
+                "INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me) VALUES (?, ?, ?, ?, ?, 0)",
+                ("NEW", DIRECT, "15550000002", "after", sent_at()),
+            )
+        with self.assertRaises(MCPError) as error:
+            self.poll(cursor)
+        self.assertEqual(error.exception.code, -32026)
 
     def test_status_posts_and_channels_are_not_messages(self):
         cursor = self.poll()["cursor"]
@@ -114,7 +130,10 @@ class EventsTests(FixtureStores):
         cursor = self.poll(chat_jid=LID_CHAT)["cursor"]
         self.store("A", DIRECT, "elsewhere", sent_at())
         self.store("B", LID_CHAT, "here", sent_at())
-        self.assertEqual(self.ids(self.poll(cursor, chat_jid=LID_CHAT)), ["B"])
+        result = self.poll(cursor, chat_jid=LID_CHAT)
+        self.assertEqual(self.ids(result), ["B"])
+        # Stored under the bare number, the chat shows the person's known name, as in the tools.
+        self.assertIn("Push Only", MARKER.fullmatch(result["events"][0]["data"]["chatName"]).group(2))
 
     def test_max_events_pages_without_losing_messages(self):
         cursor = self.poll()["cursor"]

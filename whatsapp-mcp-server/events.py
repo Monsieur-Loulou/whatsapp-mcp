@@ -6,11 +6,10 @@ served by poll (`events/poll`) and push (`events/stream`), on protocol revision
 2026-07-28 and later. Clients that do not speak the extension never call these methods
 and keep using the tools unchanged.
 
-The bridge writes every message into messages.db; this module reads that store. A cursor
-is "v1:<rowid>:<seen>": every row up to that SQLite rowid was read at Unix time <seen>.
-A row stored later but sent more than a day before <seen> comes from a history sync, not
-from a new arrival, and is skipped without a gap. Messages queued while the bridge was
-offline are sent shortly before they are stored, so they are delivered.
+The bridge writes every message into messages.db, and marks with `live = 1` those it
+received as they happened (offline queues included), as opposed to those a history sync
+restores; only live messages fire the event. A cursor is "v1:<rowid>:<seen>": every row up
+to that SQLite rowid was read at Unix time <seen>, which bounds replay under maxAgeMs.
 
 The bridge stores with INSERT OR REPLACE, so a message stored again gets a new rowid and can
 be delivered twice: the eventId stays the same, so clients deduplicate by it, as the spec says.
@@ -19,6 +18,7 @@ be delivered twice: the eventId stays the same, so clients deduplicate by it, as
 from __future__ import annotations
 
 import logging
+import sqlite3
 import time
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -44,13 +44,13 @@ EVENT_NAME = "message.received"
 HEADER_MISMATCH = -32020
 NOT_FOUND = -32023
 RESOURCE_EXHAUSTED = -32025
+UNSUPPORTED = -32026
 
 POLL_INTERVAL_MS = 5000
 DEFAULT_MAX_EVENTS = 50
 MAX_EVENTS = 100
 SCAN_LIMIT = 500
 PREVIEW_CHARS = 500
-HISTORY_GRACE_SECONDS = 24 * 3600
 STREAM_CHECK_SECONDS = 1.0
 DEFAULT_HEARTBEAT_MS = 30000
 MIN_HEARTBEAT_MS = 5000
@@ -176,8 +176,17 @@ def _epoch(timestamp: str) -> float:
     return moment.timestamp()
 
 
+def _chat_name(chat_jid: str, stored: str | None, names: dict[str, str]) -> str | None:
+    """The name the tools show: a person chat stored under a bare number gets the known name."""
+    is_person = chat_jid.endswith("@s.whatsapp.net") or chat_jid.endswith("@lid")
+    if is_person and not whatsapp._is_real_name(stored):
+        return names.get(whatsapp._bare_user(chat_jid), stored)
+    return stored
+
+
 def _occurrence(row: tuple, sent_at: float, names: dict[str, str], nonce: str) -> dict[str, Any]:
     _, message_id, chat_jid, sender, content, _, media_type, chat_name = row
+    chat_name = _chat_name(chat_jid, chat_name, names)
     sender_name = whatsapp.get_sender_name(sender, names) if sender else None
     return {
         "eventId": f"{chat_jid}/{message_id}",
@@ -226,7 +235,6 @@ def read_events(
     if after_rowid == last_rowid:
         return Batch(rowid=last_rowid, seen=read_at)
 
-    history_floor = seen - HISTORY_GRACE_SECONDS
     age_floor = None
     if max_age_ms is not None and max_age_ms >= 0 and seen < read_at - max_age_ms / 1000:
         # Replay starts at the later of the cursor and now - maxAge.
@@ -236,7 +244,8 @@ def read_events(
         "SELECT messages.rowid, messages.id, messages.chat_jid, messages.sender, messages.content, "
         "messages.timestamp, messages.media_type, chats.name FROM messages "
         "LEFT JOIN chats ON chats.jid = messages.chat_jid "
-        f"WHERE messages.rowid > ? AND messages.rowid <= ? AND messages.is_from_me = 0 AND {_NOT_A_CHAT}"
+        "WHERE messages.rowid > ? AND messages.rowid <= ? AND messages.live = 1 AND messages.is_from_me = 0 "
+        f"AND {_NOT_A_CHAT}"
     )
     params: list[Any] = [after_rowid, last_rowid]
     if chat_jid is not None:
@@ -245,8 +254,15 @@ def read_events(
     query += " ORDER BY messages.rowid LIMIT ?"
     params.append(SCAN_LIMIT + 1)
     # Rows up to last_rowid only: rows stored meanwhile get higher rowids and wait for the next read.
-    with closing(whatsapp._connect_messages()) as conn:
-        rows = conn.execute(query, params).fetchall()
+    with closing(whatsapp._connect_read_only(whatsapp.MESSAGES_DB_PATH)) as conn:
+        try:
+            rows = conn.execute(query, params).fetchall()
+        except sqlite3.OperationalError as error:
+            if "live" not in str(error):
+                raise
+            raise MCPError(
+                UNSUPPORTED, "Unsupported", {"feature": "bridge", "reason": "the WhatsApp bridge must be updated and restarted"}
+            ) from None
 
     # A partial read keeps the old read time: the rest of the backlog is judged against it.
     batch = Batch(rowid=after_rowid, seen=seen, has_more=len(rows) > SCAN_LIMIT)
@@ -262,8 +278,6 @@ def read_events(
             sent_at = _epoch(row[5])
         except (TypeError, ValueError):
             logger.warning("skipped message with unreadable timestamp at rowid %s", row[0])
-            continue
-        if sent_at < history_floor:
             continue
         if age_floor is not None and sent_at < age_floor:
             batch.gap = True
@@ -362,9 +376,6 @@ class WhatsAppEvents(Extension):
                 await anyio.sleep(STREAM_CHECK_SECONDS)
                 continue
             last_error = None
-            if batch.gap:
-                await active(batch.cursor, True)
-                last_sent = time.monotonic()
             for event, event_rowid in batch.events:
                 # Each event carries the position right after it.
                 await _notify(
@@ -372,6 +383,10 @@ class WhatsAppEvents(Extension):
                     "notifications/events/event",
                     {**event, "cursor": format_cursor(event_rowid, batch.seen), "_meta": meta},
                 )
+                last_sent = time.monotonic()
+            if batch.gap:
+                # After the batch's events, so the fresh cursor never skips one of them.
+                await active(batch.cursor, True)
                 last_sent = time.monotonic()
             # maxAge stops applying by itself once the cursor's read time is recent.
             rowid, seen = batch.rowid, batch.seen

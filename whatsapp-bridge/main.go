@@ -79,6 +79,7 @@ const messageStoreSchema = `
 		file_sha256 BLOB,
 		file_enc_sha256 BLOB,
 		file_length INTEGER,
+		live INTEGER NOT NULL DEFAULT 0,
 		PRIMARY KEY (id, chat_jid),
 		FOREIGN KEY (chat_jid) REFERENCES chats(jid)
 	);
@@ -106,12 +107,41 @@ func NewMessageStore() (*MessageStore, error) {
 		db.Close()
 		return nil, fmt.Errorf("failed to create tables: %v", err)
 	}
+	if err := migrateMessageStore(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to migrate message database: %v", err)
+	}
 	if err := os.Chmod("store/messages.db", 0600); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("failed to secure message database: %v", err)
 	}
 
 	return &MessageStore{db: db}, nil
+}
+
+// migrateMessageStore adds the columns newer bridges write to a store created by an older one.
+// live marks a message received as it happened, as opposed to one restored by a history
+// sync: the MCP server's message.received event reports live messages only.
+func migrateMessageStore(db *sql.DB) error {
+	rows, err := db.Query("SELECT name FROM pragma_table_info('messages')")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return err
+		}
+		if name == "live" {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = db.Exec("ALTER TABLE messages ADD COLUMN live INTEGER NOT NULL DEFAULT 0")
+	return err
 }
 
 // Close the database connection
@@ -129,8 +159,9 @@ func (store *MessageStore) StoreChat(jid, name string, lastMessageTime time.Time
 }
 
 // Store a message in the database
+// live is true for a message received as it happened, false for one restored by a history sync.
 func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, timestamp time.Time, isFromMe bool,
-	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64) error {
+	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64, live bool) error {
 	// Only store if there's actual content or media
 	if content == "" && mediaType == "" {
 		return nil
@@ -138,9 +169,9 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 
 	_, err := store.db.Exec(
 		`INSERT OR REPLACE INTO messages 
-		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length) 
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		id, chatJID, sender, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength,
+		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length, live) 
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, chatJID, sender, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, live,
 	)
 	return err
 }
@@ -721,6 +752,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		fileSHA256,
 		fileEncSHA256,
 		fileLength,
+		true,
 	)
 
 	if err != nil {
@@ -1794,6 +1826,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					fileSHA256,
 					fileEncSHA256,
 					fileLength,
+					false,
 				)
 				if err != nil {
 					logger.Warnf("Failed to store history message: %v", err)
