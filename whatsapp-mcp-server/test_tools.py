@@ -25,8 +25,7 @@ INJECTION = (
 
 
 def call_tool(name, arguments):
-    result = asyncio.run(main.mcp.call_tool(name, arguments))
-    content, structured = result
+    structured = asyncio.run(main.mcp.call_tool(name, arguments)).structured_content
     return structured["result"] if "result" in structured and len(structured) == 1 else structured
 
 

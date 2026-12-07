@@ -6,7 +6,7 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 from typing import List, Dict, Any, Optional
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 from mcp.server.auth.provider import AccessToken, TokenVerifier
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.transport_security import TransportSecuritySettings
@@ -30,6 +30,7 @@ from whatsapp import (
     new_nonce as _new_nonce,
     untrusted_text as _untrusted,
 )
+from events import WhatsAppEvents
 
 # One loopback-only HTTP process is shared by every Codex task. Stdio remains
 # available for compatibility and local troubleshooting.
@@ -71,8 +72,9 @@ if MCP_TRANSPORT == "streamable-http":
         ),
     )
 
-mcp = FastMCP(
-    "whatsapp",
+mcp = MCPServer("whatsapp", extensions=[WhatsAppEvents()], **mcp_options)
+
+HTTP_OPTIONS: dict[str, Any] = dict(
     host="127.0.0.1",
     port=8082,
     streamable_http_path="/mcp",
@@ -83,7 +85,6 @@ mcp = FastMCP(
         allowed_hosts=["127.0.0.1:8082", "localhost:8082"],
         allowed_origins=["http://127.0.0.1:8082", "http://localhost:8082"],
     ),
-    **mcp_options,
 )
 
 def _message_dict(message, nonce: str) -> Dict[str, Any]:
@@ -493,4 +494,7 @@ if __name__ == "__main__":
     if MCP_TRANSPORT == "stdio":
         # Auto-shutdown if the parent MCP client dies.
         threading.Thread(target=_exit_when_orphaned, daemon=True).start()
-    mcp.run(transport=MCP_TRANSPORT)
+    if MCP_TRANSPORT == "streamable-http":
+        mcp.run(transport=MCP_TRANSPORT, **HTTP_OPTIONS)
+    else:
+        mcp.run(transport=MCP_TRANSPORT)
